@@ -1,0 +1,117 @@
+{
+  "status": "fail",
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "seconds": 620.1885302066803,
+  "adaptation_ranking": [
+    {
+      "method": "campe",
+      "benchmark_utility": 0.8988263606351564
+    },
+    {
+      "method": "ctta",
+      "benchmark_utility": 0.5952115718601287
+    },
+    {
+      "method": "domain_randomization",
+      "benchmark_utility": 0.4533111334596465
+    },
+    {
+      "method": "stdw",
+      "benchmark_utility": 0.37020577208077265
+    },
+    {
+      "method": "source_only",
+      "benchmark_utility": 0.3516493297189438
+    },
+    {
+      "method": "direct_finetune",
+      "benchmark_utility": 0.22134698380388387
+    }
+  ],
+  "ablation_ranking": [
+    {
+      "ablation": "no_kinematic_gate",
+      "benchmark_utility": 0.38954722706255185,
+      "architecture_score": 0.25373042762587494,
+      "old_domain_forgetting": 0.007241158833582899,
+      "collision_rate": 0.0
+    },
+    {
+      "ablation": "no_trust_region",
+      "benchmark_utility": 0.3959779419112791,
+      "architecture_score": 0.2524929408766825,
+      "old_domain_forgetting": 0.007241158833582899,
+      "collision_rate": 0.0
+    },
+    {
+      "ablation": "full",
+      "benchmark_utility": 0.39394523168807244,
+      "architecture_score": 0.2465732341525902,
+      "old_domain_forgetting": 0.007241158833582899,
+      "collision_rate": 0.0
+    },
+    {
+      "ablation": "no_uncertainty",
+      "benchmark_utility": 0.39388282157053633,
+      "architecture_score": 0.24655364515873218,
+      "old_domain_forgetting": 0.007241158833582899,
+      "collision_rate": 0.0
+    },
+    {
+      "ablation": "no_ensemble",
+      "benchmark_utility": 0.39388282157053633,
+      "architecture_score": 0.24652442956582696,
+      "old_domain_forgetting": 0.007241158833582899,
+      "collision_rate": 0.0
+    },
+    {
+      "ablation": "no_mode_priors",
+      "benchmark_utility": 0.36692513461603365,
+      "architecture_score": 0.2461282486701918,
+      "old_domain_forgetting": 0.007241158833582899,
+      "collision_rate": 0.0
+    },
+    {
+      "ablation": "no_margin",
+      "benchmark_utility": 0.39261779923818263,
+      "architecture_score": 0.2445600606127348,
+      "old_domain_forgetting": 0.007241158833582899,
+      "collision_rate": 0.0
+    },
+    {
+      "ablation": "no_safety",
+      "benchmark_utility": 0.3839088294191918,
+      "architecture_score": 0.23895554001019442,
+      "old_domain_forgetting": 0.007241158833582899,
+      "collision_rate": 0.0011481481481481468
+    },
+    {
+      "ablation": "no_old_anchor",
+      "benchmark_utility": 0.39691864602172183,
+      "architecture_score": 0.23059514064203143,
+      "old_domain_forgetting": 0.08094933107941824,
+      "collision_rate": 0.0
+    },
+    {
+      "ablation": "no_drift_separation",
+      "benchmark_utility": 0.3998588495048666,
+      "architecture_score": 0.20609048725406792,
+      "old_domain_forgetting": 0.007241158833582899,
+      "collision_rate": 0.0
+    },
+    {
+      "ablation": "no_dynamic_weight",
+      "benchmark_utility": 0.3975318536439625,
+      "architecture_score": 0.18931690503379361,
+      "old_domain_forgetting": 0.007241158833582899,
+      "collision_rate": 0.0
+    }
+  ],
+  "shard_base": "/root/autodl-tmp/tmc-stdw/tmc_project_v3/screen_final_defaults_shards_20260808_154233"
+}

@@ -1,0 +1,18 @@
+[mpc-screen] 7/75
+[mpc-screen] 14/75
+[mpc-screen] 21/75
+[mpc-screen] 28/75
+[mpc-screen] 35/75
+[mpc-screen] 42/75
+[mpc-screen] 49/75
+[mpc-screen] 56/75
+[mpc-screen] 63/75
+[mpc-screen] 70/75
+[mpc-screen] 75/75
+                        benchmark_utility  capture_success_medium  formation_score  final_performance       aoi       per  usv_distance  full_mpc_fallback_rate  full_mpc_residual_rate  full_mpc_terminal_link_rate  usv_period_mean  full_mpc_priority_extras
+mpc_variant                                                                                                                                                                                                                                                    
+fim_path_priority_wcp7           0.500459                    0.24         0.513907           0.490780  1.014936  0.448024          70.0                     1.0                     0.0                          0.0              5.0                    2.2672
+fim_path_priority_wcp8           0.495682                    0.24         0.510941           0.478802  0.993494  0.454591          70.0                     1.0                     0.0                          0.0              5.0                    0.0000
+fim                              0.471014                    0.20         0.497252           0.446971  1.520419  0.438343          70.0                     0.0                     0.0                          0.0              5.0                    0.0000
+raw=/root/autodl-tmp/tmc-stdw/tmc_project_v3/results/screening/mpc_wcp_retry5_v4_raw.csv
+summary=/root/autodl-tmp/tmc-stdw/tmc_project_v3/results/screening/mpc_wcp_retry5_v4_summary.csv

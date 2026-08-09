@@ -1,0 +1,18 @@
+[mpc-screen] 10/100
+[mpc-screen] 20/100
+[mpc-screen] 30/100
+[mpc-screen] 40/100
+[mpc-screen] 50/100
+[mpc-screen] 60/100
+[mpc-screen] 70/100
+[mpc-screen] 80/100
+[mpc-screen] 90/100
+[mpc-screen] 100/100
+                                      benchmark_utility  capture_success_medium  formation_score  final_performance       aoi       per  usv_distance  full_mpc_fallback_rate  full_mpc_residual_rate  full_mpc_terminal_link_rate  usv_period_mean  full_mpc_priority_extras
+mpc_variant                                                                                                                                                                                                                                                                  
+fim_path_priority_wcp7_geom25_robust           0.534208                    0.32         0.522042           0.502289  0.992035  0.444115          70.0                1.000000                0.000000                          0.0              5.0                    2.2808
+wcp7_geom50_residual_strict                    0.514507                    0.28         0.515262           0.486189  1.010888  0.447650          70.0                0.860667                0.139333                          0.0              5.0                    2.2816
+wcp7_geom50_residual_std                       0.514392                    0.28         0.515245           0.485438  1.005872  0.447122          70.0                0.730667                0.269333                          0.0              5.0                    2.2840
+fim                                            0.471014                    0.20         0.497252           0.446971  1.520419  0.438343          70.0                0.000000                0.000000                          0.0              5.0                    0.0000
+raw=/root/autodl-tmp/tmc-stdw/tmc_project_v3/results/screening/mpc_residual_guard5_v4_raw.csv
+summary=/root/autodl-tmp/tmc-stdw/tmc_project_v3/results/screening/mpc_residual_guard5_v4_summary.csv

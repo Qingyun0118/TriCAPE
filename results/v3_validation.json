@@ -1,0 +1,36 @@
+{
+  "status": "ok",
+  "files": [
+    {
+      "file": "adaptation_raw.csv",
+      "rows": 240,
+      "errors": []
+    },
+    {
+      "file": "control_plane_raw.csv",
+      "rows": 300,
+      "errors": []
+    },
+    {
+      "file": "domain_shift_raw.csv",
+      "rows": 80,
+      "errors": []
+    },
+    {
+      "file": "robustness_raw.csv",
+      "rows": 400,
+      "errors": []
+    },
+    {
+      "file": "safety_ablation_raw.csv",
+      "rows": 330,
+      "errors": []
+    },
+    {
+      "file": "sensitivity_raw.csv",
+      "rows": 200,
+      "errors": []
+    }
+  ],
+  "errors": []
+}

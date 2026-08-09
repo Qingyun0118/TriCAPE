@@ -1,0 +1,12 @@
+policy_variant,scenario,mean_delta,win_rate,n
+maneuver_update085,adversarial_mix,0.03518408224417875,0.6,5
+maneuver_update085,blackout_chase,-0.0023713686422445644,0.4,5
+maneuver_update085,deceptive_target,-0.21269824485686833,0.0,5
+maneuver_update085,direction_switch,0.06517037920650563,0.4,5
+maneuver_update085,long_burst_loss,-2.261120359914326e-05,0.4,5
+maneuver_update085,random_target,0.13789059964701375,0.6,5
+maneuver_update085,recurrent_shift,0.058442499814966964,0.8,5
+maneuver_update085,sensor_anomaly,-0.1405306404876267,0.2,5
+maneuver_update085,severe_thruster,0.23829774558588487,0.8,5
+maneuver_update085,strong_current,0.47151968693642254,1.0,5
+maneuver_update085,__overall__,0.06508821282446338,0.52,50

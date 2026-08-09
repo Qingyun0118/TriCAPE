@@ -1,0 +1,18 @@
+[mpc-screen] 7/75
+[mpc-screen] 14/75
+[mpc-screen] 21/75
+[mpc-screen] 28/75
+[mpc-screen] 35/75
+[mpc-screen] 42/75
+[mpc-screen] 49/75
+[mpc-screen] 56/75
+[mpc-screen] 63/75
+[mpc-screen] 70/75
+[mpc-screen] 75/75
+                                      benchmark_utility  capture_success_medium  formation_score  final_performance       aoi       per  usv_distance  full_mpc_fallback_rate  full_mpc_residual_rate  full_mpc_terminal_link_rate  usv_period_mean  full_mpc_priority_extras
+mpc_variant                                                                                                                                                                                                                                                                  
+wcp7_geom25_robust_residual_strict             0.534270                    0.32         0.522046           0.502392  0.991965  0.444126          70.0                0.859333                0.140667                          0.0              5.0                    2.2808
+fim_path_priority_wcp7_geom25_robust           0.534208                    0.32         0.522042           0.502289  0.992035  0.444115          70.0                1.000000                0.000000                          0.0              5.0                    2.2808
+fim                                            0.471014                    0.20         0.497252           0.446971  1.520419  0.438343          70.0                0.000000                0.000000                          0.0              5.0                    0.0000
+raw=/root/autodl-tmp/tmc-stdw/tmc_project_v3/results/screening/mpc_robust_residual5_v4_raw.csv
+summary=/root/autodl-tmp/tmc-stdw/tmc_project_v3/results/screening/mpc_robust_residual5_v4_summary.csv

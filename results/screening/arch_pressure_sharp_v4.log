@@ -1,0 +1,21 @@
+[arch-screen] 1/3
+[arch-screen] 2/3
+[arch-screen] 3/3
+[arch-screen] 13/135
+[arch-screen] 26/135
+[arch-screen] 39/135
+[arch-screen] 52/135
+[arch-screen] 65/135
+[arch-screen] 78/135
+[arch-screen] 91/135
+[arch-screen] 104/135
+[arch-screen] 117/135
+[arch-screen] 130/135
+[arch-screen] 135/135
+ablation                     full  no_kinematic_gate  no_trust_region  full_margin
+architecture_variant                                                              
+pressure_sharp_t016_w02  0.264653           0.269581         0.266336    -0.004928
+pressure_sharp_t015_w02  0.264508           0.269581         0.266203    -0.005073
+pressure_sharp_t014_w02  0.264398           0.269581         0.266088    -0.005183
+pressure_sharp_t013_w02  0.264311           0.269581         0.265877    -0.005269
+current                  0.263213           0.269581         0.264760    -0.006368

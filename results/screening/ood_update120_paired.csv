@@ -1,0 +1,11 @@
+policy_variant,scenario,mean_delta,win_rate,n
+maneuver_update085,deceptive_target,-0.07378893843123505,0.2,5
+maneuver_update085,direction_switch,0.12516661168316096,0.4,5
+maneuver_update085,random_target,0.22163398291211042,0.8,5
+maneuver_update085,sensor_anomaly,0.006055433236698282,0.8,5
+maneuver_update085,__overall__,0.06976677235018366,0.55,20
+maneuver_update120,deceptive_target,-0.07491620144211611,0.2,5
+maneuver_update120,direction_switch,0.055086926584416385,0.4,5
+maneuver_update120,random_target,0.22514192215666756,1.0,5
+maneuver_update120,sensor_anomaly,0.005217787296959675,0.6,5
+maneuver_update120,__overall__,0.05263260864898188,0.55,20
