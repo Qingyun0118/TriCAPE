@@ -1,0 +1,57 @@
+{
+  "highest": {
+    "formation_score": 0.6954230365342902,
+    "final_performance": 0.5113632386932404,
+    "radius_error": 2.1822502597321605,
+    "aoi": 0.3339691123287429,
+    "per": 0.17919699097635639,
+    "mission_outcome_medium": "timeout"
+  },
+  "high": {
+    "formation_score": 0.6954230585567354,
+    "final_performance": 0.5113631339796634,
+    "radius_error": 2.18224993022992,
+    "aoi": 0.33396911125047085,
+    "per": 0.17919699097635639,
+    "mission_outcome_medium": "timeout"
+  },
+  "current_highest_saved": 0.5113632386932404,
+  "original_source_hashes": {
+    "config.py": "72eb82c3324d8ac6fe3d79d0a38743118f951bdf365fe09a46058a1021ce05f7",
+    "environment.py": "e80170ec653b2ce9a08267df47fa107e70de55b28852ab8620dc5d2e5515037a",
+    "policy.py": "c69a16902c65d198686d7ebe6edd24cc7a4af4b8dc5b98b913208393277f1db1",
+    "experiment.py": "410b287e2dc1b364e83a135c6e847e5e20d4193bb777859197b4964dfe641050"
+  },
+  "runtime": {
+    "python": "3.12.13 | packaged by Anaconda, Inc. | (main, Jul  9 2026, 14:38:16) [GCC 14.3.0]",
+    "torch": "2.12.1+cu132",
+    "numpy": "2.5.2",
+    "device": "cuda",
+    "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU",
+    "checkpoint_sha256": "e17ccf723ffbd843f74d9de280cb6d07b1886e4e5916bca09e23a6648882c1d4"
+  },
+  "historical": {
+    "formation_score": 0.6946908051661561,
+    "final_performance": 0.5029137057601997,
+    "radius_error": 2.186507635950602,
+    "aoi": 0.3339474812389934,
+    "per": 0.1791969909763563,
+    "mission_outcome_medium": "timeout"
+  },
+  "new_legacy_high": {
+    "formation_score": 0.6954230585567354,
+    "final_performance": 0.5113631339796634,
+    "radius_error": 2.18224993022992,
+    "aoi": 0.33396911125047085,
+    "per": 0.17919699097635639,
+    "mission_outcome_medium": "timeout"
+  },
+  "new_and_original_high_metrics_exact": true,
+  "job": {
+    "family": "adaptation",
+    "scenario": "gradual",
+    "method": "source_only",
+    "planner": "full_mpc",
+    "seed": 3
+  }
+}

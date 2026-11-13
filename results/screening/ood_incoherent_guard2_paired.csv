@@ -1,6 +1,0 @@
-policy_variant,scenario,mean_delta,win_rate,n
-maneuver,deceptive_target,-0.1446073981049597,0.2,5
-maneuver,direction_switch,0.06856921638530653,0.4,5
-maneuver,random_target,0.21952160202706544,0.8,5
-maneuver,sensor_anomaly,0.005000288497180682,0.6,5
-maneuver,__overall__,0.037120927201148235,0.5,20

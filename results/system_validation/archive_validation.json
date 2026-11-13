@@ -1,0 +1,39 @@
+{
+  "status": "passed",
+  "archive_sha256": "b26e343488153d13d2d4d7d9310968cce337cf1a5fa6882341127feecf7344b4",
+  "expected_rows": 1550,
+  "actual_rows": 1550,
+  "files": [
+    {
+      "file": "results/domain_shift_raw.csv",
+      "rows": 80,
+      "errors": []
+    },
+    {
+      "file": "results/adaptation_raw.csv",
+      "rows": 240,
+      "errors": []
+    },
+    {
+      "file": "results/safety_ablation_raw.csv",
+      "rows": 330,
+      "errors": []
+    },
+    {
+      "file": "results/control_plane_raw.csv",
+      "rows": 300,
+      "errors": []
+    },
+    {
+      "file": "results/robustness_raw.csv",
+      "rows": 400,
+      "errors": []
+    },
+    {
+      "file": "results/sensitivity_raw.csv",
+      "rows": 200,
+      "errors": []
+    }
+  ],
+  "errors": []
+}

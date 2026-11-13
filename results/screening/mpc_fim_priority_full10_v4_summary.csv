@@ -1,3 +1,0 @@
-mpc_variant,benchmark_utility,capture_success_medium,formation_score,final_performance,aoi,per,usv_distance,full_mpc_fallback_rate,full_mpc_residual_rate,full_mpc_terminal_link_rate,usv_period_mean,full_mpc_priority_extras
-fim_path_priority,0.4600051244732968,0.16,0.5141165582982112,0.4334132578270529,1.0392475748891052,0.43601918816585683,70.0,1.0,0.0,0.0,5.0,2.0
-fim,0.45584670544202466,0.14,0.5062598153045432,0.4560087580794444,1.4761407304073575,0.4325815944924849,70.0,0.0,0.0,0.0,5.0,0.0

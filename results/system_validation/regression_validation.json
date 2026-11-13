@@ -1,0 +1,31 @@
+{
+  "status": "passed",
+  "runtime": {
+    "python": "3.12.13 | packaged by Anaconda, Inc. | (main, Jul  9 2026, 14:38:16) [GCC 14.3.0]",
+    "torch": "2.12.1+cu132",
+    "numpy": "2.5.2",
+    "device": "cuda",
+    "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU",
+    "checkpoint_sha256": "e17ccf723ffbd843f74d9de280cb6d07b1886e4e5916bca09e23a6648882c1d4"
+  },
+  "methods": [
+    {
+      "method": "source_only",
+      "status": "passed",
+      "errors": [],
+      "max_absolute_error": {}
+    },
+    {
+      "method": "ctta",
+      "status": "passed",
+      "errors": [],
+      "max_absolute_error": {}
+    },
+    {
+      "method": "campe",
+      "status": "passed",
+      "errors": [],
+      "max_absolute_error": {}
+    }
+  ]
+}
