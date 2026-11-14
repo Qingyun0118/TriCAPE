@@ -247,8 +247,18 @@ def run_episode(
     backbone: str = "td3",
     strength: float = 1.0,
     retain_controller: bool = False,
+    system: str = "legacy",
+    device: Optional[str] = None,
+    aerial_config=None,
 ) -> Tuple[Dict[str, float], Optional[AdaptiveController]]:
-    env = PursuitEnv(cfg, seed=seed)
+    if system == "legacy":
+        env = PursuitEnv(cfg, seed=seed)
+    elif system == "legacy_uav":
+        from .legacy_aerial import LegacyAerialConfig, LegacyAerialEnv
+        settings = aerial_config or LegacyAerialConfig()
+        env = LegacyAerialEnv(cfg, settings, seed=seed)
+    else:
+        raise ValueError(f"unknown system mode: {system}")
     obs = env.reset()
     info = _initial_info(env)
     controller = AdaptiveController(
@@ -257,6 +267,7 @@ def run_episode(
         checkpoint=checkpoint_path(root, backbone, cfg.n_auv),
         seed=seed,
         ablation=ablation,
+        device=device,
     )
     wall_start = time.perf_counter()
     while env.step_id < cfg.max_steps:
@@ -295,6 +306,10 @@ def run_episode(
         "usv_movement_budget": cfg.usv_movement_budget,
         "bandwidth": cfg.total_bandwidth,
     })
+    if system != "legacy":
+        metrics.update({"system": system, "device": str(controller.device)})
+    if system == "legacy_uav":
+        metrics.update(env.aerial_summary())
     return metrics, controller if retain_controller else None
 
 
