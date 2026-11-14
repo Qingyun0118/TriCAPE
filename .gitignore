@@ -1,39 +1,34 @@
-# Python bytecode and caches
+# Local scientific artifacts: never commit experiment outputs or tests.
+/results/
+/tests/
+/logs*/
+/runs/
+/stage_shards*/
+/results_archive_*/
+
+# Python caches and local environments.
 __pycache__/
 *.py[cod]
-*$py.class
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .coverage
 htmlcov/
-
-# Local Python environments
 .venv/
 venv/
 env/
 envs/
 
-# Editors and operating systems
+# Local editor configuration, credentials and temporary files.
 .idea/
 .vscode/
 .DS_Store
 Thumbs.db
-
-# Runtime-only outputs
-*.tmp
-*.temp
-*.pid
-wandb/
-runs/
-logs/
-results/_shards/
-results/**/_shards/
-results/**/tmp/
-
-# Local credentials and environment overrides
 .env
 .env.*
 !.env.example
 *.pem
 *.key
+*.tmp
+*.temp
+*.pid
