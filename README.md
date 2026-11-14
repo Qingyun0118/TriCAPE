@@ -1,141 +1,106 @@
-# CAMPE: Communication-Aware Markov Policy Evolution
+# CAMPE 原论文协议＋UAV 基线
 
-Official PyTorch research artifact for communication-aware USV-assisted multi-AUV moving-target encirclement under non-stationary dynamics, intermittent acoustic links, and online policy adaptation.
+当前项目保留原论文 USV–AUV 环境和 CAMPE，在其上独立运行 UAV 飞行、视觉、海面感知与双向无线通信。UAV 观测仅记录，不进入控制器；水下初始化、观测、融合、通信调度、命令执行和捕获协议保持原实现。
 
-CAMPE combines a frozen TD3/SAC control backbone, a safety-constrained low-parameter online adapter, and a robust geometry-aware Full MPC communication/control plane. The repository contains the implementation, five frozen checkpoints, all official per-seed results, audit outputs, figures, and the complete experiment report.
+活动系统仅有 `legacy` 与 `legacy_uav` 两种模式。此前的集中式三域环境、位置线索叠加、筛选脚本、报告和历史结果已迁往本地归档，后续信息融合以当前旁路基线另行扩展。开发约束见 [AGENTS.md](AGENTS.md)。
 
-> **Scope of the SOTA statement.** “SOTA” in this repository means best performance under the registered in-project protocol with identical observations, resource budgets, models, trajectories, and random seeds. It is not a claim of ranking on an external public leaderboard.
-
-## Highlights
-
-- Strict capture requires small radial error, a bounded maximum angular gap, the target inside the AUV convex enclosure, safe inter-AUV separation, and a continuous stable hold window.
-- Every episode has exactly one terminal outcome: `success`, `escape`, `collision`, `border`, or `timeout`.
-- Loose, medium, and strict capture criteria are evaluated on the same model, seeds, and trajectories.
-- The official protocol contains **1,550 episodes** across six experiment families and passes all protocol consistency checks.
-- All official runs were executed on an NVIDIA RTX 4090; raw per-seed records and 95% confidence summaries are included.
-
-## Key results
-
-| Registered comparison | Result | Audit condition |
-|---|---:|---|
-| CAMPE vs. Continual TTA, OOD utility | **+0.07734 ± 0.03454** | 95% CI lower bound `+0.04280`; wins on 9/10 seeds |
-| Full MPC vs. FIM, control-plane utility | **+0.06397 ± 0.01724** | 95% CI lower bound `+0.04673`; wins on 10/10 seeds |
-| Full MPC vs. FIM, mission utility | **+0.04375 ± 0.03020** | 95% CI lower bound `+0.01356`; wins on 9/10 seeds |
-| Full MPC vs. FIM, AoI | **50/50 paired cases improved** | Same bandwidth, mobility budget, model, and seeds |
-| Protocol validation | **0 errors** | Exclusive outcomes and `loose ≥ medium ≥ strict` verified |
-
-The complete motivation, method, experiment list, scenario-level tables, sensitivity analysis, ablations, confidence audits, and limitations are in [EXPERIMENT_REPORT_V3.md](EXPERIMENT_REPORT_V3.md).
-
-![Capture-criterion sensitivity](results/figures_v3/capture_sensitivity.png)
-
-## Repository layout
+## 目录与运行输入
 
 ```text
-.
-├── campe/                         # Environment, policies, configuration, experiments
-├── checkpoints/                   # Frozen TD3/SAC checkpoints (Git LFS)
-├── results/                       # Raw CSVs, summaries, audits, timing, and figures
-│   ├── figures_v3/                # Official V3 figures
-│   └── screening/                 # Architecture/planner candidate-screening records
-├── run_sharded_v2.py              # Deterministic parallel official protocol runner
-├── run_stage_v2.py                # Single-stage runner
-├── validate_v2.py                 # Protocol and raw-result validation
-├── analyze_v2.py                  # Paired-seed analysis and audit metrics
-├── generate_report_v2.py          # Rebuild figures and the V3 report
-├── EXPERIMENT_REPORT_V3.md         # Complete scientific report
-├── ARTIFACTS.md                   # Inventory and SHA-256 checksums
-└── requirements.txt               # Runtime dependencies
+Code/
+├── campe/                 # 原协议核心、UAV、相机、无线及运行工具
+├── checkpoints/           # 五个冻结权重，Git LFS
+├── run_uav.py             # 当前基线入口
+├── run_experiments.py     # 原论文六类实验的分片运行入口
+├── run_stage.py           # 单类实验入口
+├── requirements.txt
+├── AGENTS.md
+├── tests/                 # 本地测试与验证代码，不提交 Git
+└── results/               # 本地参考与运行结果，不提交 Git
+    ├── references/
+    ├── uav/<运行标识>/
+    ├── experiments/<运行标识>/
+    ├── stage/<运行标识>/
+    └── validation/<运行标识>/
 ```
 
-Legacy reports and screening scripts are retained for provenance and to make the architecture-selection process auditable.
+`Code/` 保持独立 Git 仓库。历史资料位于上级目录的 `.local_archive/Code_cleanup_20261114_133434/`，不属于活动代码。结果、测试、缓存和本地归档均不纳入提交。
 
-## Installation
-
-Clone with Git LFS enabled so the frozen checkpoints and release archives are downloaded correctly.
+运行需要 `checkpoints/` 内五个既有权重；四艇 TD3 权重为当前默认输入，其余权重支持原论文骨干与尺度实验。使用 Git LFS 获取权重：
 
 ```bash
 git lfs install
-git clone https://github.com/Dramwig/campe-usv-auv-encirclement.git
-cd campe-usv-auv-encirclement
 git lfs pull
-
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
 ```
 
-The official server environment used Python 3, PyTorch `2.12.1+cu130`, CUDA `13.0`, and an NVIDIA GeForce RTX 4090. The implementation is not tied to a particular CUDA build, but reproducing the reported timings requires a comparable GPU.
+入口只读使用冻结权重，缺失时停止，不自动训练或覆盖。
 
-## Quick verification
+## 环境与运行
 
-Validate the committed raw results and run a deterministic smoke episode:
+以下命令在 `Code/` 目录执行，统一使用已有 Conda `rlenv`。依赖见 [requirements.txt](requirements.txt)。正式运行需要可访问宿主机 GPU 的上下文，默认 CUDA 和 `high` 矩阵精度。
+
+运行一次原协议＋UAV 旁路：
 
 ```bash
-python validate_v2.py --root .
-python validate_v2.py --root . --smoke --seeds 0
+conda run --no-capture-output -n rlenv python run_uav.py --scenarios joint --seeds 0 --device cuda
 ```
 
-The full validation should report zero outcome-exclusivity, capture-monotonicity, row-count, and metadata errors.
-
-## Reproduce the official protocol
-
-The commands below regenerate all six registered experiment families. They are intended for a CUDA server; run them from a data-disk checkout if system-disk space is constrained.
+运行正常、联合扰动及原协议对照：
 
 ```bash
-python run_sharded_v2.py \
-  --root . \
-  --mode full \
-  --shards-per-stage 10 \
-  --max-parallel 16 \
-  --archive-results
-
-python validate_v2.py --root .
-python analyze_v2.py --root . --output results/v3_analysis.json
-python generate_report_v2.py --root .
+conda run --no-capture-output -n rlenv python run_uav.py \
+  --system both --scenarios source joint --seeds 0 1 2 --device cuda
 ```
 
-To run only selected experiment families, pass one or more stages:
+`--system legacy` 只运行原协议；默认 `legacy_uav` 增加 UAV 旁路。`normal` 是 `source` 的别名。`--air-fault visual_occlusion` 或 `--air-fault rf_blackout` 只扰动空中系统。
+
+小规模 CPU 调试可显式指定：
 
 ```bash
-python run_sharded_v2.py --root . --mode full --stages adaptation robustness
+conda run --no-capture-output -n rlenv python run_uav.py --device cpu --max-steps 8 --seeds 0
 ```
 
-Available stages are `domain_shift`, `adaptation`, `safety_ablation`, `control_plane`, `robustness`, and `sensitivity`. The full run uses seeds 0–9 for the main experiments and seeds 0–4 for sensitivity experiments.
+输出默认写入 `results/uav/<运行标识>/`，包括配置与环境元数据、指标、平台轨迹和无线消息。`--output` 可指定 `results/` 内的独立目录。无线预算和随机流与原水下系统隔离，新增 UAV 不占用原水声或适配通信资源。
 
-## Registered experiment matrix
+## 原论文实验
 
-| Task | Purpose | Episodes |
-|---|---|---:|
-| 1 | Frozen source policy under isolated domain shifts | 80 |
-| 2 | Six adaptation methods under gradual, sudden, joint, and recurrent shifts | 240 |
-| 3 | Full CAMPE and ten targeted architecture ablations | 330 |
-| 4 | Six USV planners under communication/control stress | 300 |
-| 5 | Four methods across ten OOD scenarios | 400 |
-| 6 | Capture, architecture, resource, and scalability sensitivity | 200 |
+原论文实验函数和五个冻结权重保留，两个原论文实验入口使用 CUDA。六类实验为 `domain_shift`、`adaptation`、`safety_ablation`、`control_plane`、`robustness`、`sensitivity`。
 
-## Capture protocol
+```bash
+conda run --no-capture-output -n rlenv python run_experiments.py \
+  --mode full --stages adaptation control_plane --device cuda
 
-For AUV-to-target ranges `r_i(t)` and desired radius `R`, capture uses the mean radial error, the largest adjacent angular gap around the target, target containment, collision clearance, and persistent stability. A single favorable time step is never counted as success.
+conda run --no-capture-output -n rlenv python run_stage.py \
+  --stage adaptation --seeds 0 1 2 --device cuda
+```
 
-| Criterion | Radial error | Maximum angular gap | Continuous hold | Final stable fraction | Final score |
-|---|---:|---:|---:|---:|---:|
-| Loose | 4.55 m | 1.56 × ideal | 5.0 s | 0.55 | 0.57 |
-| Medium | 3.50 m | 1.40 × ideal | 10.0 s | 0.70 | 0.65 |
-| Strict | 2.52 m | 1.22 × ideal | 15.0 s | 0.84 | 0.73 |
+省略 `--stages` 运行全部六类。完整模式的主要实验使用 seeds 0–9，敏感性实验使用 seeds 0–4；`--mode quick` 用于小规模运行。分片与并行度通过 `--shards-per-stage`、`--max-parallel` 指定，日志和分片都写入该次结果目录。
 
-Collision, border violation, or escape invalidates capture. Otherwise, an episode that never establishes the required persistent capture state is a timeout.
+## 本地验证
 
-## Artifact integrity
+按项目约定，测试代码和参考结果不随 Git 提交。重新克隆或换工作目录时，从项目本地资产独立部署 `tests/`，并部署以下参考目录到 `results/references/`：
 
-All five checkpoints downloaded from the experiment server were verified byte-for-byte using SHA-256. Exact hashes, sizes, result counts, and archive hashes are recorded in [ARTIFACTS.md](ARTIFACTS.md). Git LFS is used for `*.pt`, `*.zip`, and `*.tar.gz` artifacts.
+| 参考目录 | 内容 |
+|---|---|
+| `legacy_aerial_before_cleanup/` | 清理前原协议/UAV 配对的逐步数组、指标和元数据 |
+| `reference_before/` | Source Only、CTTA、CAMPE 三条历史轨迹及指标 |
+| `baseline_220/` | 清理前220回合基础实验及历史比较报告 |
+| `official/` | 原论文六张原始结果表 |
 
-## Repository design references
+参考数据的来源记录在 `results/references/provenance.json`。运行和验证不依赖代码根目录中的历史压缩包。
 
-The release layout follows conventions used by comparable research repositories: [MarineGym](https://github.com/Marine-RL/MarineGym) for installation/quick-start/citation-oriented navigation, [MAPPO](https://github.com/marlbenchmark/on-policy) for explicit training commands and hyperparameter reproducibility, and [Tent](https://github.com/DequanWang/tent) for compact test-time-adaptation examples and result reporting.
+```bash
+conda run --no-capture-output -n rlenv python -m unittest discover \
+  -s tests -p 'test_*.py' -v
 
-## Citation and license
+conda run --no-capture-output -n rlenv python tests/validate_baseline.py \
+  --suite all --device cuda
+```
 
-Publication metadata has not yet been finalized. Until a paper citation is available, cite the repository URL and the exact Git commit used for an experiment.
+验证输出位于 `results/validation/<运行标识>/`，可通过 `--output` 指定新目录。单独执行使用 `--suite paired`、`regression` 或 `baseline`：
 
-No open-source license has been assigned to this private research release. Copyright remains with the project authors; access to the repository does not grant redistribution rights.
+- 配对验证：正常和联合扰动各十个种子，两种模式共40回合；逐步观测、动作、状态、反馈及原非计时指标精确一致，并与清理前参考比较。
+- 历史回归：三条代表轨迹沿用采集时的 `highest` 精度；其他正式实验和配对使用 `high`。
+- 基础实验：重跑220回合，与清理前非计时结果精确比较；原历史归档误差另外报告，不调整既定阈值。
+
+源码或配置改变后使用新输出目录。只有环境与源码指纹一致的运行才可续跑；参考缺失或检查未执行时不视为通过。
