@@ -6,36 +6,6 @@
 
 独立的主动感知／拓扑研究协议由 `run_topology.py` 运行，不接入原 `run_episode()` 的模式分派，也不改变上述两种基线。
 
-## 三域协同进化：阶段式实现
-
-`run_tri_domain.py` 是遵循上级 `TRI_DOMAIN_SPEC.md` 的独立入口。目前实施到 P0：
-因果二域 C0、独立巡航 C1、显式 Oracle，覆盖 13 个场景实例。有限声纳、分层流、
-目标深度、延迟水声遥测、UAV/RF 和证据广播均在新模块中实现。控制器和 USV
-规划使用收到的缓存与估计几何；Oracle 是显式真值例外。
-
-```bash
-conda run --no-capture-output -n rlenv python run_tri_domain.py \
-  --stage smoke --device cpu --max-steps 16 --seeds 1000
-
-conda run --no-capture-output -n rlenv python run_tri_domain.py \
-  --stage p0 --configs C0 Oracle --device cuda --seeds 1000-1019 \
-  --shards 20 --max-parallel 4 --output results/tri_domain/p0_dev
-```
-
-G0 使用 520 回合完整开发矩阵，按种子配对、13 场景等权和 Student t 区间判定。
-未通过时必须停在 P0；P1–P4 的方法与冻结不提前开放。开发运行只接受种子
-1000–1019，正式实验和测试种子必须先验证冻结清单。CPU 只用于冒烟与报告。
-分片可并行；仅当源码、配置、环境指纹一致时才复用完成回合。
-
-结果包括 `metadata.json`、每回合 `trajectory.npz` 与 `metrics.json`、汇总表、
-配对差值、`stage_gate.json`、图、`report_zh.md`、`calibration_log.md` 和权重哈希。
-在已有目录重建报告：
-
-```bash
-conda run --no-capture-output -n rlenv python run_tri_domain.py \
-  --stage report --device cpu --output results/tri_domain/p0_dev
-```
-
 ## 主动感知与拓扑重构实验
 
 新增协议使用 1 UAV、1 USV、4 AUV，允许 AUV–AUV 水声多跳；UAV 仍只经 RF 连接 USV。四种方法为 `fixed`、`random`、`heuristic`、`learning`，均比较 `follow` 和 `active` 两种飞行方式，两组均融合实际收到的视觉观测。拓扑动作限于最多四条水声边的树／森林，不代表任意冗余网状网络。

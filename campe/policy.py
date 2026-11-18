@@ -296,9 +296,6 @@ class AdaptiveController:
         self.fast_mode_history = []
         self.selected_candidates = []
         self.learning_active = 0.0
-        self.evidence_rate_multiplier = 1.0
-        self.evidence_weight_multiplier = 1.0
-        self.evidence_residual_prior = None
 
     def _backbone_action(self, obs: Dict[str, np.ndarray]) -> np.ndarray:
         feature = torch.from_numpy(make_features(obs, self.cfg)).to(self.device)
@@ -1147,14 +1144,10 @@ class AdaptiveController:
             rates *= 0.55
         elif self.method == "direct_finetune":
             rates *= 1.45
-        rates = rates * self.evidence_rate_multiplier
         for i, rate in enumerate(rates):
             jitter = self.rng.normal(0.0, 0.015, 2)
             self.residual_ensemble[i] = (1.0 - rate) * self.residual_ensemble[i] + rate * (robust_residual + jitter)
             self.effectiveness_ensemble[i] = (1.0 - rate) * self.effectiveness_ensemble[i] + rate * effect_observation
-        if self.evidence_residual_prior is not None:
-            prior, beta = self.evidence_residual_prior
-            self.residual_ensemble = (1 - beta) * self.residual_ensemble + beta * prior[None, :]
 
         residual_norm = float(np.linalg.norm(np.mean(self.residual_ensemble, axis=0)))
         effect_shift = abs(1.0 - float(np.mean(self.effectiveness_ensemble)))
@@ -1209,7 +1202,6 @@ class AdaptiveController:
                     0.0,
                     0.75,
                 ))
-            weight *= self.evidence_weight_multiplier
             old = self.adapter.copy()
             prediction = context @ self.adapter
             gradient = np.outer(context, prediction - pseudo_residual)
