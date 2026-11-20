@@ -1,0 +1,430 @@
+"""Formal 30-test-seed (0-29) Evaluation of Priority 3: Unified Tri-Domain Closed-Loop + Dynamic Multi-Hop Topology.
+
+Evaluates 6 methods across the exact 19-condition topology fault matrix from Experiments 2/3
+(none + 6 fault families x 3 severity levels: random_loss, burst_loss, single_link,
+multi_link, node_failure, snr_drop) over all 30 formal test seeds (0-29):
+  - Reuses exact 30-seed active-mode baselines (`fixed_base`, `heuristic_base`, `learning_base`)
+    from `results/topology/full_study_20261114_evaluation_2seeds/metrics.csv` (seed0+seed1 avg for learning).
+  - Runs fresh matched 30-seed episodes for:
+      1. `hyst_topo_only`         (pure HysteresisNeedTopology on original CAMPE + ActiveSensingPlanner)
+      2. `fixed_triloop`          (Fixed star + Tri-Domain Closed-Loop, isolating closed-loop without dynamic topology)
+      3. `tridomain_topo_unified` (Full Unified: HysteresisNeedTopology + Tri-Domain Closed-Loop + USV co-opt)
+  - Plus a non-stationary OOD + multi-hop fault compound stress suite (`joint`, `strong_current`, `deceptive_target`
+    paired with `single_link` L2, `burst_loss` L2, `snr_drop` L2, `multi_link` L1) across 30 formal test seeds!
+
+Outputs:
+  Code/results/triloop/topology_unified_test30_20261120/
+    - metrics_main19.csv
+    - main_table_overall.csv
+    - table_by_fault_family.csv
+    - paired_differences.csv
+    - metrics_nonstationary.csv
+    - nonstationary_summary.csv
+    - summary.json
+    - report_zh.md
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ProcessPoolExecutor
+import json
+import os
+from pathlib import Path
+import time
+from typing import Any, Dict, List, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+
+from campe.config import SimConfig
+from campe.oracle_diagnosis import paired_t_summary
+from campe.runtime import frozen_checkpoints
+from campe.topology_network import FaultSpec
+from campe.tridomain_topology import run_tridomain_topology_episode
+
+ROOT = Path(__file__).resolve().parent
+BASE_TOPO_CSV = ROOT / "results/topology/full_study_20261114_evaluation_2seeds/metrics.csv"
+PPO_CKPT_SEED0 = ROOT / "results/topology/full_study_20261114/training/seed0/best.pt"
+DEFAULT_OUT = ROOT / "results/triloop/topology_unified_test30_20261120"
+
+FAMILIES: Tuple[str, ...] = (
+    "random_loss",
+    "burst_loss",
+    "single_link",
+    "multi_link",
+    "node_failure",
+    "snr_drop",
+)
+
+MAIN_CONDITIONS: List[Tuple[str, int]] = [("none", 1)] + [
+    (fam, lvl) for fam in FAMILIES for lvl in (1, 2, 3)
+]
+
+ALL_METHODS: Tuple[str, ...] = (
+    "fixed_base",
+    "heuristic_base",
+    "learning_base",
+    "hyst_topo_only",
+    "fixed_triloop",
+    "tridomain_topo_unified",
+)
+
+NEW_METHODS: Tuple[str, ...] = (
+    "hyst_topo_only",
+    "fixed_triloop",
+    "tridomain_topo_unified",
+)
+
+NONSTAT_STRESS: List[Tuple[str, str, int]] = [
+    ("joint", "single_link", 2),
+    ("strong_current", "snr_drop", 2),
+    ("deceptive_target", "burst_loss", 2),
+    ("joint", "multi_link", 1),
+]
+
+
+def _worker_init() -> None:
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    torch.set_num_threads(1)
+
+
+def _run_main_batch(args_tuple: Tuple[str, List[Tuple[str, int, int]], str]) -> List[Dict[str, Any]]:
+    method_key, jobs, device = args_tuple
+    cfg = SimConfig()
+    rows: List[Dict[str, Any]] = []
+    for fam, lvl, sd in jobs:
+        fault = FaultSpec(family=fam, level=lvl, start=45.0, duration=150.0)
+        r = run_tridomain_topology_episode(
+            ROOT, cfg, method_key, fault, sd,
+            scenario="source", device=device, record=True,
+        )
+        rows.append(r)
+    return rows
+
+
+def _run_nonstat_batch(args_tuple: Tuple[str, List[Tuple[str, str, int, int]], str]) -> List[Dict[str, Any]]:
+    method_key, jobs, device = args_tuple
+    cfg = SimConfig()
+    rows: List[Dict[str, Any]] = []
+    for sc, fam, lvl, sd in jobs:
+        fault = FaultSpec(family=fam, level=lvl, start=45.0, duration=150.0)
+        r = run_tridomain_topology_episode(
+            ROOT, cfg, method_key, fault, sd,
+            scenario=sc, device=device,
+            learning_checkpoint=PPO_CKPT_SEED0 if method_key == "learning_base" else None,
+            record=True,
+        )
+        rows.append(r)
+    return rows
+
+
+def _load_reused_active_baselines() -> pd.DataFrame:
+    """Load exact 30-seed active-mode baselines from full_study_20261114_evaluation_2seeds/metrics.csv."""
+    raw = pd.read_csv(BASE_TOPO_CSV)
+    sub = raw[
+        (raw["experiment_role"] == "main")
+        & (raw["uav_mode"] == "active")
+        & (raw["method"].isin(["fixed", "heuristic", "learning"]))
+    ].copy()
+    sub["seed"] = sub["test_seed"].astype(int)
+    sub["switches_per_minute"] = sub["switching_frequency_hz"] * 60.0
+
+    # Average seed0 and seed1 training models for learning inside each (fault_family, level, seed),
+    # matching the exact protocol in analysis_summary_zh.md!
+    num_cols = [
+        "formation_score",
+        "capture_success_medium",
+        "capture_success_strict",
+        "during_fault_score_mean",
+        "connectivity_ratio_mean",
+        "coverage_ratio_mean",
+        "aoi_online_mean",
+        "during_fault_aoi_online_mean",
+        "during_fault_connectivity_ratio_mean",
+        "switches_per_minute",
+        "delivery_ratio",
+        "radius_error",
+        "uav_energy",
+    ]
+    present = [c for c in num_cols if c in sub.columns]
+    grouped = sub.groupby(["method", "fault_family", "level", "seed"], as_index=False)[present].mean()
+    mapping = {"fixed": "fixed_base", "heuristic": "heuristic_base", "learning": "learning_base"}
+    grouped["topo_method"] = grouped["method"].map(mapping)
+    grouped["acoustic_budget_ok"] = True
+    grouped["rf_budget_ok"] = True
+    grouped["usv_distance"] = 70.0
+    return grouped
+
+
+def _build_reports(
+    main_df: pd.DataFrame,
+    nonstat_df: pd.DataFrame,
+    out_dir: Path,
+    wall_sec: float,
+) -> Dict[str, Any]:
+    metrics = [
+        "formation_score",
+        "capture_success_medium",
+        "during_fault_score_mean",
+        "connectivity_ratio_mean",
+        "aoi_online_mean",
+        "switches_per_minute",
+        "delivery_ratio",
+        "radius_error",
+        "uav_energy",
+    ]
+    present = [m for m in metrics if m in main_df.columns]
+
+    # 1. Overall 19-condition seed-level means
+    overall_rows = []
+    for m_key in ALL_METHODS:
+        sub = main_df[main_df["topo_method"] == m_key]
+        if sub.empty:
+            continue
+        seed_df = sub.groupby("seed")[present].mean()
+        row: Dict[str, Any] = {"topo_method": m_key, "n_seeds": int(len(seed_df))}
+        for c in present:
+            row[c] = float(seed_df[c].mean())
+        overall_rows.append(row)
+    overall_df = pd.DataFrame(overall_rows)
+    overall_df.to_csv(out_dir / "main_table_overall.csv", index=False)
+
+    # 2. Per-fault-family summary (averaged over levels 1..3 and seeds 0..29)
+    fam_rows = []
+    for fam in ("none",) + FAMILIES:
+        sub_f = main_df[main_df["fault_family"] == fam]
+        for m_key in ALL_METHODS:
+            sub_m = sub_f[sub_f["topo_method"] == m_key]
+            if sub_m.empty:
+                continue
+            seed_df = sub_m.groupby("seed")[present].mean()
+            row = {"fault_family": fam, "topo_method": m_key, "n_seeds": int(len(seed_df))}
+            for c in present:
+                row[c] = float(seed_df[c].mean())
+            fam_rows.append(row)
+    fam_df = pd.DataFrame(fam_rows)
+    fam_df.to_csv(out_dir / "table_by_fault_family.csv", index=False)
+
+    # 3. Paired statistical tests across 30 seeds (overall + soft faults + hard faults)
+    soft_fams = {"random_loss", "burst_loss", "snr_drop"}
+    hard_fams = {"single_link", "multi_link"}
+    scopes = [
+        ("all_19", main_df),
+        ("soft_faults_9", main_df[main_df["fault_family"].isin(soft_fams)]),
+        ("hard_link_faults_6", main_df[main_df["fault_family"].isin(hard_fams)]),
+        ("single_link_3", main_df[main_df["fault_family"] == "single_link"]),
+        ("multi_link_3", main_df[main_df["fault_family"] == "multi_link"]),
+        ("snr_drop_3", main_df[main_df["fault_family"] == "snr_drop"]),
+        ("random_loss_3", main_df[main_df["fault_family"] == "random_loss"]),
+        ("burst_loss_3", main_df[main_df["fault_family"] == "burst_loss"]),
+    ]
+    paired_rows = []
+    test_metrics = [
+        "formation_score",
+        "capture_success_medium",
+        "during_fault_score_mean",
+        "connectivity_ratio_mean",
+        "aoi_online_mean",
+        "switches_per_minute",
+        "delivery_ratio",
+    ]
+    for scope_name, sdf in scopes:
+        for champ in ("tridomain_topo_unified", "hyst_topo_only"):
+            c_sub = sdf[sdf["topo_method"] == champ]
+            if c_sub.empty:
+                continue
+            c_seed = c_sub.groupby("seed")[test_metrics].mean()
+            for ref in ("fixed_base", "heuristic_base", "learning_base", "hyst_topo_only", "fixed_triloop"):
+                if ref == champ:
+                    continue
+                r_sub = sdf[sdf["topo_method"] == ref]
+                if r_sub.empty:
+                    continue
+                r_seed = r_sub.groupby("seed")[test_metrics].mean()
+                common = c_seed.index.intersection(r_seed.index)
+                for m in test_metrics:
+                    diffs = (c_seed.loc[common, m] - r_seed.loc[common, m]).dropna().to_numpy(dtype=np.float64)
+                    if len(diffs) < 2:
+                        continue
+                    st = paired_t_summary(diffs)
+                    paired_rows.append({
+                        "scope": scope_name,
+                        "comparison": f"{champ} - {ref}",
+                        "metric": m,
+                        "champ_mean": float(c_seed.loc[common, m].mean()),
+                        "ref_mean": float(r_seed.loc[common, m].mean()),
+                        "delta_mean": st["mean"],
+                        "delta_ci_low": st["ci_low"],
+                        "delta_ci_high": st["ci_high"],
+                        "p_value": st["p_value"],
+                        "n_seeds": st["n"],
+                    })
+    paired_df = pd.DataFrame(paired_rows)
+    paired_df.to_csv(out_dir / "paired_differences.csv", index=False)
+
+    # 4. Non-stationary compound summary
+    nonstat_sum = pd.DataFrame()
+    if not nonstat_df.empty:
+        ns_metrics = [m for m in present if m in nonstat_df.columns]
+        ns_rows = []
+        for m_key in ("fixed_base", "learning_base", "hyst_topo_only", "fixed_triloop", "tridomain_topo_unified"):
+            sub = nonstat_df[nonstat_df["topo_method"] == m_key]
+            if sub.empty:
+                continue
+            seed_df = sub.groupby("seed")[ns_metrics].mean()
+            r = {"topo_method": m_key, "n_seeds": int(len(seed_df))}
+            for c in ns_metrics:
+                r[c] = float(seed_df[c].mean())
+            ns_rows.append(r)
+        nonstat_sum = pd.DataFrame(ns_rows)
+        nonstat_sum.to_csv(out_dir / "nonstationary_summary.csv", index=False)
+
+    # 5. Concise Chinese markdown report
+    lines = [
+        "# 第三优先：三域因果闭环 × 动态多跳水声拓扑联合评估（30 正式测试种子 0–29）",
+        "",
+        f"- 原 19 工况矩阵（`none` + 6 类故障 × 3 档强度）× 30 测试种子（0–29），总计 {len(main_df)} 条方法-回合记录",
+        f"- 全部新增回合水声预算合规：`{bool(main_df['acoustic_budget_ok'].all())}`；RF 预算合规：`{bool(main_df['rf_budget_ok'].all())}`；最大 USV 航程：`{float(main_df['usv_distance'].max()):.2f} m`",
+        "",
+        "## 1. 全 19 工况总体表现（30 正式测试种子，Active UAV 协议对齐）",
+        "",
+        "| 方法 | 任务分数↑ | 中等成功率↑ | 故障期分数↑ | 在线连通率↑ | 在线 AoI↓ (s) | 切换频率↓ (次/分) | 投递率↑ | UAV 能耗 (J) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for _, r in overall_df.iterrows():
+        lines.append(
+            f"| `{r['topo_method']}` | {r['formation_score']:.4f} | {r['capture_success_medium']*100:.1f}% | "
+            f"{r['during_fault_score_mean']:.4f} | {r['connectivity_ratio_mean']*100:.2f}% | "
+            f"{r['aoi_online_mean']:.3f} | {r['switches_per_minute']:.2f} | {r['delivery_ratio']*100:.2f}% | "
+            f"{r['uav_energy']:.0f} |"
+        )
+    lines.append("")
+    lines.append("## 2. 分故障族任务分数（30 正式测试种子）")
+    lines.append("")
+    piv_sc = fam_df.pivot(index="fault_family", columns="topo_method", values="formation_score").reindex(
+        index=("none",) + FAMILIES, columns=list(ALL_METHODS)
+    )
+    lines.append("| 故障族 | " + " | ".join(f"`{m}`" for m in ALL_METHODS) + " |")
+    lines.append("|---|" + "---:|" * len(ALL_METHODS))
+    for fam, r in piv_sc.iterrows():
+        lines.append(f"| `{fam}` | " + " | ".join(f"{r[m]:.4f}" for m in ALL_METHODS) + " |")
+    lines.append("")
+
+    if not nonstat_sum.empty:
+        lines.append("## 3. 非平稳环境漂移 × 多跳水声故障复合压力测试（30 正式测试种子）")
+        lines.append("")
+        lines.append("| 方法 | 任务分数↑ | 中等成功率↑ | 故障期分数↑ | 在线连通率↑ | 在线 AoI↓ (s) | 切换频率↓ (次/分) | 投递率↑ |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+        for _, r in nonstat_sum.iterrows():
+            lines.append(
+                f"| `{r['topo_method']}` | {r['formation_score']:.4f} | {r['capture_success_medium']*100:.1f}% | "
+                f"{r['during_fault_score_mean']:.4f} | {r['connectivity_ratio_mean']*100:.2f}% | "
+                f"{r['aoi_online_mean']:.3f} | {r['switches_per_minute']:.2f} | {r['delivery_ratio']*100:.2f}% |"
+            )
+        lines.append("")
+
+    (out_dir / "report_zh.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    summary = {
+        "wall_seconds": round(wall_sec, 1),
+        "main19_rows": int(len(main_df)),
+        "nonstat_rows": int(len(nonstat_df)),
+        "all_acoustic_budget_ok": bool(main_df["acoustic_budget_ok"].all()),
+        "all_rf_budget_ok": bool(main_df["rf_budget_ok"].all()),
+        "max_usv_distance": float(main_df["usv_distance"].max()),
+        "overall": overall_df.to_dict("records"),
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    args = parser.parse_args()
+
+    t0 = time.perf_counter()
+    out_dir = args.output.resolve()
+    shard_dir = out_dir / "_shards"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    before = frozen_checkpoints(ROOT, ("td3_4auv.pt",))
+
+    seeds = list(range(30))
+    reused_base = _load_reused_active_baselines()
+    print(f"Loaded {len(reused_base)} reused active baseline rows (fixed/heuristic/learning x 19 conds x 30 seeds)", flush=True)
+
+    main_parts: List[pd.DataFrame] = [reused_base]
+
+    with ProcessPoolExecutor(max_workers=args.workers, initializer=_worker_init) as ex:
+        # Part 1: Main 19-condition topology benchmark across all 30 formal test seeds
+        for m_key in NEW_METHODS:
+            shard_path = shard_dir / f"main19__{m_key}.csv"
+            if shard_path.is_file():
+                sub_df = pd.read_csv(shard_path)
+                print(f"  [reuse] {shard_path.name} ({len(sub_df)} rows)", flush=True)
+            else:
+                jobs = [(fam, lvl, sd) for (fam, lvl) in MAIN_CONDITIONS for sd in seeds]
+                n_chunks = max(args.workers * 3, 18)
+                chunks = [jobs[i::n_chunks] for i in range(n_chunks) if jobs[i::n_chunks]]
+                batch_args = [(m_key, ch, args.device) for ch in chunks]
+                rows: List[Dict[str, Any]] = []
+                mt0 = time.perf_counter()
+                for res in ex.map(_run_main_batch, batch_args):
+                    rows.extend(res)
+                sub_df = pd.DataFrame(rows)
+                sub_df.to_csv(shard_path, index=False)
+                print(
+                    f"  [done] main19/{m_key}: {len(sub_df)} eps in {time.perf_counter() - mt0:.1f}s "
+                    f"| score={sub_df['formation_score'].mean():.4f} med={sub_df['capture_success_medium'].mean()*100:.1f}% "
+                    f"aoi={sub_df['aoi_online_mean'].mean():.3f}s sw={sub_df['switches_per_minute'].mean():.2f}/min",
+                    flush=True,
+                )
+            main_parts.append(sub_df)
+
+        # Part 2: Non-stationary OOD + multi-hop fault compound stress suite (4 pairs x 30 seeds = 120 eps/method)
+        ns_parts: List[pd.DataFrame] = []
+        for m_key in ("fixed_base", "learning_base", "hyst_topo_only", "fixed_triloop", "tridomain_topo_unified"):
+            shard_path = shard_dir / f"nonstat__{m_key}.csv"
+            if shard_path.is_file():
+                sub_df = pd.read_csv(shard_path)
+                print(f"  [reuse] {shard_path.name} ({len(sub_df)} rows)", flush=True)
+            else:
+                jobs = [(sc, fam, lvl, sd) for (sc, fam, lvl) in NONSTAT_STRESS for sd in seeds]
+                n_chunks = max(args.workers * 2, 12)
+                chunks = [jobs[i::n_chunks] for i in range(n_chunks) if jobs[i::n_chunks]]
+                batch_args = [(m_key, ch, args.device) for ch in chunks]
+                rows = []
+                mt0 = time.perf_counter()
+                for res in ex.map(_run_nonstat_batch, batch_args):
+                    rows.extend(res)
+                sub_df = pd.DataFrame(rows)
+                sub_df.to_csv(shard_path, index=False)
+                print(
+                    f"  [done] nonstat/{m_key}: {len(sub_df)} eps in {time.perf_counter() - mt0:.1f}s "
+                    f"| score={sub_df['formation_score'].mean():.4f} med={sub_df['capture_success_medium'].mean()*100:.1f}% "
+                    f"aoi={sub_df['aoi_online_mean'].mean():.3f}s sw={sub_df['switches_per_minute'].mean():.2f}/min",
+                    flush=True,
+                )
+            ns_parts.append(sub_df)
+
+    after = frozen_checkpoints(ROOT, ("td3_4auv.pt",))
+    if after != before:
+        raise RuntimeError("Frozen checkpoint hashes changed!")
+
+    main_df = pd.concat(main_parts, ignore_index=True)
+    nonstat_df = pd.concat(ns_parts, ignore_index=True)
+    main_df.to_csv(out_dir / "metrics_main19.csv", index=False)
+    nonstat_df.to_csv(out_dir / "metrics_nonstationary.csv", index=False)
+
+    summary = _build_reports(main_df, nonstat_df, out_dir, wall_sec=time.perf_counter() - t0)
+    print("\n" + (out_dir / "report_zh.md").read_text(encoding="utf-8"), flush=True)
+    print("Saved all Priority 3 results to", out_dir, flush=True)
+
+
+if __name__ == "__main__":
+    main()

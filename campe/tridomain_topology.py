@@ -1,0 +1,703 @@
+"""Unified Tri-Domain Closed-Loop + Hysteresis Need-Driven Dynamic Multi-Hop Topology (Priority 3).
+
+Combines:
+  1. HysteresisNeedTopology: Exact 125-spanning-tree causal optimizer with
+     uplink-liveness soft-vs-hard discrimination, hop airtime efficiency,
+     AUV decision-need weighting (n_k), edge-edit switching penalty,
+     hysteresis margin, and minimum dwell hold to suppress soft-fault chatter
+     while preserving rapid hard-link detouring.
+  2. TriDomainTopologyEnv: Subclasses TopologyEnv (zero edits to any baseline
+     or topology_* module) to connect CrossDomainFusionHub (Channels S+A+B+C),
+     TriLoopController, 3D anti-chatter DecisionValueUAVPlanner, and
+     topology-aware USV mobility directly onto the causal multi-hop
+     AcousticNetwork (9000 B/s half-duplex, 20/80 management/data split).
+"""
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+from itertools import combinations
+import math
+from pathlib import Path
+import time
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+from .config import DomainConfig, SimConfig, ideal_gap
+from .experiment import _capture_profiles, _domain_for, checkpoint_path
+from .policy import AdaptiveController
+from .topology_environment import TopologyConfig, TopologyEnv
+from .topology_network import FaultSpec
+from .topology_policy import EDGES, STAR_EDGES, FixedTopology, HeuristicTopology, PPOTopology, RandomTopology
+from .topology_report import analyze_episode
+from .tridomain_fusion import CausalEvidence, CrossDomainFusionHub
+from .tridomain_loop import (
+    TRI_METHODS,
+    DecisionNeeds,
+    DecisionValueUAVPlanner,
+    TriLoopController,
+    compute_auv_decision_needs,
+)
+
+
+_EDGE_TO_IDX: Dict[Tuple[int, int], int] = {edge: i for i, edge in enumerate(EDGES)}
+
+
+def _build_spanning_trees() -> Tuple[
+    Tuple[Tuple[Tuple[int, int], ...], ...],
+    np.ndarray,
+    Tuple[Tuple[Tuple[int, ...], ...], ...],
+    np.ndarray,
+    np.ndarray,
+    int,
+]:
+    """Enumerate all 5^(5-2) = 125 labeled spanning trees on {0, 1, 2, 3, 4}."""
+    trees_edges: List[Tuple[Tuple[int, int], ...]] = []
+    masks: List[np.ndarray] = []
+    paths_all: List[Tuple[Tuple[int, ...], ...]] = []
+    hops_all: List[np.ndarray] = []
+    relay_pen_all: List[float] = []
+    star_idx = -1
+
+    for comb in combinations(range(10), 4):
+        parent = list(range(5))
+
+        def find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        ok = True
+        adj: List[List[Tuple[int, int]]] = [[] for _ in range(5)]
+        for e_idx in comb:
+            u, v = EDGES[e_idx]
+            ru, rv = find(u), find(v)
+            if ru == rv:
+                ok = False
+                break
+            parent[ru] = rv
+            adj[u].append((v, e_idx))
+            adj[v].append((u, e_idx))
+        if not ok:
+            continue
+
+        # BFS from USV (node 0) to get unique edge path to each AUV (nodes 1..4).
+        bfs_paths: Dict[int, Tuple[int, ...]] = {0: ()}
+        bfs_nodes: Dict[int, Tuple[int, ...]] = {0: (0,)}
+        queue = [0]
+        while queue:
+            cur = queue.pop(0)
+            for nxt, e_idx in adj[cur]:
+                if nxt not in bfs_paths:
+                    bfs_paths[nxt] = bfs_paths[cur] + (e_idx,)
+                    bfs_nodes[nxt] = bfs_nodes[cur] + (nxt,)
+                    queue.append(nxt)
+        if len(bfs_paths) != 5:
+            continue
+
+        edges_tuple = tuple(EDGES[e_idx] for e_idx in comb)
+        mask = np.zeros(10, dtype=np.float64)
+        mask[list(comb)] = 1.0
+        auv_paths = tuple(bfs_paths[node] for node in range(1, 5))
+        hops = np.array([len(p) for p in auv_paths], dtype=np.int64)
+
+        # Count how many downstream AUVs each intermediate AUV relays (load concentration penalty).
+        relay_counts = np.zeros(5, dtype=np.float64)
+        for node in range(1, 5):
+            for intermediate in bfs_nodes[node][1:-1]:
+                relay_counts[intermediate] += 1.0
+        relay_pen = float(np.sum(np.maximum(0.0, relay_counts[1:] - 1.0) ** 2))
+
+        if edges_tuple == STAR_EDGES:
+            star_idx = len(trees_edges)
+        trees_edges.append(edges_tuple)
+        masks.append(mask)
+        paths_all.append(auv_paths)
+        hops_all.append(hops)
+        relay_pen_all.append(relay_pen)
+
+    assert len(trees_edges) == 125 and star_idx >= 0
+    return (
+        tuple(trees_edges),
+        np.asarray(masks, dtype=np.float64),
+        tuple(paths_all),
+        np.asarray(hops_all, dtype=np.int64),
+        np.asarray(relay_pen_all, dtype=np.float64),
+        star_idx,
+    )
+
+
+_TREE_EDGES, _TREE_MASKS, _TREE_PATHS, _TREE_HOPS, _TREE_RELAY_PEN, _STAR_TREE_IDX = _build_spanning_trees()
+
+
+@dataclass(frozen=True)
+class HysteresisConfig:
+    hop_efficiency: float = 0.86
+    edit_penalty: float = 0.032
+    hysteresis_margin: float = 0.055
+    min_dwell_s: float = 4.5
+    emergency_dwell_s: float = 2.0
+    need_weight: float = 0.45
+    relay_load_penalty: float = 0.012
+    decision_period: float = 1.0
+
+
+class HysteresisNeedTopology:
+    """Strictly causal 125-tree optimizer with soft-vs-hard discrimination and hysteresis hold."""
+
+    def __init__(self, seed: int = 0, config: Optional[HysteresisConfig] = None):
+        self.config = config or HysteresisConfig()
+        self.reset(seed)
+
+    def reset(self, seed: int = 0) -> None:
+        self.seed = int(seed)
+        self._tick = 0
+        self._last_switch_time = -1e9
+        self._current_tree_idx = _STAR_TREE_IDX
+        self._initialized = False
+
+    def _estimate_link_reliability(self, state: Mapping[str, Any], now: float) -> np.ndarray:
+        """Causal per-edge delivery probability q_e in [0, 1] from arrived probes & uplink AoI."""
+        edge_success = np.clip(np.asarray(state["edge_success"], dtype=np.float64), 0.0, 1.0)
+        edge_age = np.asarray(state["edge_age"], dtype=np.float64)
+        edge_seen = np.asarray(state["edge_seen"], dtype=np.float64)
+        aoi = np.asarray(state["aoi"], dtype=np.float64)
+        prev = np.asarray(state["previous_edges"], dtype=np.float64)
+
+        q = np.zeros(10, dtype=np.float64)
+        for e in range(10):
+            seen = np.isfinite(edge_seen[e]) and edge_seen[e] >= 0.0
+            age = float(edge_age[e]) if np.isfinite(edge_age[e]) else 1e6
+            if not seen:
+                # Startup prior on star edges before first discovery returns (~0-2 s).
+                if now < 3.0 and EDGES[e][0] == 0:
+                    q[e] = 0.85
+                else:
+                    q[e] = 0.02
+                continue
+
+            fresh = 1.0 if age <= 2.5 else math.exp(-(age - 2.5) / 2.0)
+            qe = float(edge_success[e]) * fresh
+
+            # Direct star edge (0, k+1) currently installed: cross-check with causal uplink AoI.
+            u, v = EDGES[e]
+            if u == 0 and prev[e] > 0.5:
+                k = v - 1
+                node_aoi = float(aoi[k])
+                if node_aoi <= 2.5:
+                    # Recent uplink delivery proves this direct link is physically alive (soft loss, not cut).
+                    qe = max(qe, 0.62 * math.exp(-node_aoi / 3.2))
+                elif node_aoi >= 3.2 and age >= 3.2:
+                    # Both data uplinks and probes failed consecutively -> hard outage collapse.
+                    outage_dur = min(node_aoi, age) - 3.0
+                    qe *= math.exp(-outage_dur / 1.4)
+            q[e] = float(np.clip(qe, 0.005, 0.99))
+        return q
+
+    def decide(self, state: Mapping[str, Any]) -> List[Tuple[int, int]]:
+        cfg = self.config
+        now = float(state["now"]) if "now" in state else self._tick * cfg.decision_period
+        self._tick += 1
+
+        prev = np.asarray(state["previous_edges"], dtype=np.float64)
+        if not self._initialized or float(np.sum(prev)) < 0.5:
+            self._initialized = True
+            self._current_tree_idx = _STAR_TREE_IDX
+            self._last_switch_time = now
+            return list(STAR_EDGES)
+
+        # Match current tree index if previous_edges matches a spanning tree.
+        cur_idx = self._current_tree_idx
+        if not np.allclose(_TREE_MASKS[cur_idx], prev, atol=0.1):
+            dists = np.sum(np.abs(_TREE_MASKS - prev[None, :]), axis=1)
+            cur_idx = int(np.argmin(dists))
+            self._current_tree_idx = cur_idx
+
+        q = self._estimate_link_reliability(state, now)
+        aoi = np.asarray(state["aoi"], dtype=np.float64)
+        raw_needs = state.get("auv_needs", None)
+        if raw_needs is not None and len(raw_needs) == 4:
+            need_vec = np.clip(np.asarray(raw_needs, dtype=np.float64), 0.0, 1.0)
+        else:
+            need_vec = np.zeros(4, dtype=np.float64)
+
+        aoi_urg = np.clip((aoi - 2.0) / 6.0, 0.0, 1.0)
+        auv_weights = 1.0 + cfg.need_weight * need_vec + 0.25 * aoi_urg
+        w_sum = float(np.sum(auv_weights))
+
+        # Exact evaluation across all 125 spanning trees.
+        rel_mat = np.empty((125, 4), dtype=np.float64)
+        eff_mat = np.empty((125, 4), dtype=np.float64)
+        for m in range(125):
+            paths = _TREE_PATHS[m]
+            hops = _TREE_HOPS[m]
+            for k in range(4):
+                p_rel = 1.0
+                for e_idx in paths[k]:
+                    p_rel *= q[e_idx]
+                rel_mat[m, k] = p_rel
+                eff_mat[m, k] = (cfg.hop_efficiency ** (int(hops[k]) - 1)) * p_rel
+
+        utilities = (eff_mat @ auv_weights) / w_sum - cfg.relay_load_penalty * _TREE_RELAY_PEN
+        swaps = 0.5 * np.sum(np.abs(_TREE_MASKS - prev[None, :]), axis=1)
+        penalized = utilities - cfg.edit_penalty * swaps
+
+        best_idx = int(np.argmax(penalized))
+        cur_util = float(utilities[cur_idx])
+        best_pen = float(penalized[best_idx])
+        net_gain = best_pen - cur_util
+
+        if best_idx == cur_idx or net_gain <= cfg.hysteresis_margin:
+            return list(_TREE_EDGES[cur_idx])
+
+        since_switch = now - self._last_switch_time
+        # Emergency override: a node suffered sustained hard outage & candidate provides strong rescue.
+        edge_age = np.asarray(state["edge_age"], dtype=np.float64)
+        emergency = False
+        for k in range(4):
+            star_e = _EDGE_TO_IDX[(0, k + 1)]
+            star_age = float(edge_age[star_e]) if np.isfinite(edge_age[star_e]) else 1e6
+            if aoi[k] >= 3.2 and star_age >= 3.2 and (rel_mat[best_idx, k] - rel_mat[cur_idx, k]) >= 0.28:
+                emergency = True
+                break
+
+        required_dwell = cfg.emergency_dwell_s if emergency else cfg.min_dwell_s
+        if since_switch < required_dwell - 1e-9:
+            return list(_TREE_EDGES[cur_idx])
+
+        self._current_tree_idx = best_idx
+        self._last_switch_time = now
+        return list(_TREE_EDGES[best_idx])
+
+
+@dataclass(frozen=True)
+class TriTopoSpec:
+    name: str
+    topo_kind: str  # "fixed" | "heuristic" | "learning" | "hysteresis_need"
+    use_triloop: bool = False
+    use_usv_coopt: bool = False
+    uav_mode: str = "active"  # "follow" | "active" | "decision_value"
+
+
+TRI_TOPO_METHODS: Dict[str, TriTopoSpec] = {
+    "fixed_base": TriTopoSpec("fixed_base", "fixed", use_triloop=False, use_usv_coopt=False, uav_mode="active"),
+    "heuristic_base": TriTopoSpec("heuristic_base", "heuristic", use_triloop=False, use_usv_coopt=False, uav_mode="active"),
+    "learning_base": TriTopoSpec("learning_base", "learning", use_triloop=False, use_usv_coopt=False, uav_mode="active"),
+    "hyst_topo_only": TriTopoSpec("hyst_topo_only", "hysteresis_need", use_triloop=False, use_usv_coopt=False, uav_mode="active"),
+    "fixed_triloop": TriTopoSpec("fixed_triloop", "fixed", use_triloop=True, use_usv_coopt=False, uav_mode="decision_value"),
+    "tridomain_topo_unified": TriTopoSpec(
+        "tridomain_topo_unified", "hysteresis_need", use_triloop=True, use_usv_coopt=True, uav_mode="decision_value"
+    ),
+}
+
+
+class TriDomainTopologyEnv(TopologyEnv):
+    """Unites causal multi-hop AcousticNetwork with CrossDomainFusionHub, 3D UAV planning & USV co-opt."""
+
+    def __init__(
+        self,
+        cfg: SimConfig,
+        policy: Any,
+        spec: TriTopoSpec,
+        fault: Optional[FaultSpec] = None,
+        seed: int = 0,
+        settings: Optional[TopologyConfig] = None,
+        record: bool = True,
+    ):
+        self.topo_spec = spec
+        self.fusion: Optional[CrossDomainFusionHub] = None
+        self.uav_planner: Optional[DecisionValueUAVPlanner] = None
+        self.latest_evidence: Optional[CausalEvidence] = None
+        self.latest_needs = DecisionNeeds(0.5, 0.5, 0.3, 0.0, 0.0, 0.0)
+        self.latest_auv_residual = np.zeros(2, dtype=np.float64)
+        self.latest_auv_effectiveness = 1.0
+        self.latest_sensor_disagreement = 0.0
+        self.uav_pos_known = np.zeros(3, dtype=np.float64)
+        self._last_planned_waypoint: Optional[np.ndarray] = None
+        self._last_fused_aerial_time = -1.0
+        self._step_acoustic_targets: List[np.ndarray] = []
+        base_uav_mode = "follow" if spec.uav_mode == "follow" else "active"
+        super().__init__(
+            cfg=cfg,
+            policy=policy,
+            fault=fault,
+            uav_mode=base_uav_mode,
+            seed=seed,
+            settings=settings,
+            record=record,
+        )
+
+    def reset(self):
+        obs = super().reset()
+        self.latest_needs = DecisionNeeds(0.5, 0.5, 0.3, 0.0, 0.0, 0.0)
+        self.latest_auv_residual = np.zeros(2, dtype=np.float64)
+        self.latest_auv_effectiveness = 1.0
+        self.latest_sensor_disagreement = 0.0
+        self.uav_pos_known = np.array([
+            float(self.usv_pos[0]),
+            float(self.usv_pos[1]),
+            float(self.settings.aerial.altitude),
+        ], dtype=np.float64)
+        self._last_planned_waypoint = self.uav_pos_known.copy()
+        self._last_fused_aerial_time = -1.0
+        self._step_acoustic_targets = []
+        if self.topo_spec.use_triloop:
+            self.fusion = CrossDomainFusionHub(self.cfg, self.cached_target, self.cached_target_vel)
+            self.uav_planner = DecisionValueUAVPlanner(
+                self.cfg, self.settings.aerial, self.settings.radio
+            )
+            self.latest_evidence = self.fusion.step(
+                0.0,
+                acoustic_z=None,
+                acoustic_sigma=0.5,
+                aerial_obs=None,
+                aerial_is_new=False,
+                cached_auv=self.cached_auv,
+                cached_auv_vel=self.cached_auv_vel,
+                auv_residual_est=self.latest_auv_residual,
+                auv_effectiveness_est=self.latest_auv_effectiveness,
+                sensor_disagreement=self.latest_sensor_disagreement,
+            )
+        return obs
+
+    def policy_state(self):
+        state = super().policy_state()
+        state["now"] = float(self.step_id * self.cfg.dt)
+        if self.topo_spec.use_triloop and len(self.latest_needs.auv_needs) == 4:
+            state["auv_needs"] = np.asarray(self.latest_needs.auv_needs, dtype=np.float64)
+        else:
+            state["auv_needs"] = np.zeros(4, dtype=np.float64)
+        return state
+
+    def _consume(self, delivery):
+        super()._consume(delivery)
+        if self.topo_spec.use_triloop and delivery["kind"] == "uplink":
+            self._step_acoustic_targets.append(np.asarray(delivery["payload"]["target"], dtype=np.float64))
+
+    def _prepare(self, command, domain, learning_active):
+        if not self.topo_spec.use_triloop:
+            super()._prepare(command, domain, learning_active)
+            return
+
+        now = self.step_id * self.cfg.dt
+        self._step_snapshot = self._positions().copy()
+        self._step_acoustic_targets = []
+        self.filter.predict_to(now)
+        tick = int(math.floor(now / self.settings.decision_period + 1e-9))
+        if tick > self._management_tick:
+            self.network.discover(now, self._step_snapshot)
+            state = self.policy_state()
+            if hasattr(self.topology_policy, "act"):
+                selected, self._policy_record = self.topology_policy.act(
+                    state, deterministic=not getattr(self, "training", False)
+                )
+            else:
+                selected = self.topology_policy.decide(state)
+                self._policy_record = None
+            selected = sorted(tuple(sorted(edge)) for edge in selected)
+            old = set(self.selected_edges)
+            if self._previous_selection is not None and set(selected) != old:
+                self.switching_count += 1
+                self.edge_edits += len(old.symmetric_difference(selected))
+            if self._previous_selection is None or selected != self.selected_edges:
+                self.network.set_topology(selected, now, self._step_snapshot)
+            self.selected_edges = selected
+            self._previous_selection = selected.copy()
+            self._management_tick = tick
+
+            # 3D anti-chatter decision-value UAV planning strictly from causal USV state.
+            raw_wp = self.uav_planner.plan(
+                self.topo_spec.uav_mode,
+                evidence=self.latest_evidence,
+                cached_auv=self.cached_auv,
+                usv_pos=self.usv_pos,
+                uav_pos_known=self.uav_pos_known,
+                needs=self.latest_needs,
+                coopt=self.topo_spec.use_usv_coopt,
+            )
+            if self.topo_spec.uav_mode == "decision_value" and self._last_planned_waypoint is not None:
+                prev_wp = self._last_planned_waypoint
+                u_sense = max(self.latest_needs.n_target, self.latest_needs.n_intent)
+                horiz_db = 5.0 if u_sense >= 0.42 else 7.5
+                dh = float(np.linalg.norm(raw_wp[:2] - prev_wp[:2]))
+                xy_out = prev_wp[:2].copy() if dh < horiz_db else (0.50 * raw_wp[:2] + 0.50 * prev_wp[:2])
+                waypoint = np.array([xy_out[0], xy_out[1], float(raw_wp[2])], dtype=np.float64)
+            else:
+                waypoint = raw_wp
+            self._last_planned_waypoint = waypoint.copy()
+            distance = float(np.linalg.norm(self.uav.pos - np.r_[self.usv_pos, 0.0]))
+            self.radio.send(
+                distance=distance,
+                time=now,
+                sampled_at=now,
+                kind="uav_waypoint",
+                source="usv",
+                receiver="uav",
+                payload={"waypoint": waypoint},
+            )
+
+        # Camera exposure at UAV actual footprint (same Snell model as TopologyEnv).
+        theta = domain.current_turn_rate * now
+        rotation = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+        current = rotation @ np.array([domain.current_x, domain.current_y])
+        current += domain.current_gust * np.array([np.sin(0.075 * now + 0.4), np.cos(0.061 * now - 0.7)])
+        exposure = self.uav.observe(self.target_pos, self.usv_pos, current, now)
+        self.camera_observation = exposure
+        if exposure["time"] > self._last_air_sample:
+            self._last_air_sample = exposure["time"]
+            self.radio.send(
+                distance=float(np.linalg.norm(self.uav.pos - np.r_[self.usv_pos, 0.0])),
+                time=now,
+                sampled_at=exposure["time"],
+                kind="aerial_observation",
+                source="uav",
+                receiver="usv",
+                payload=exposure,
+            )
+
+        # Same exact multi-hop acoustic traffic protocol (512 B uplink, 64 B command, 2048 B adaptation).
+        for i in range(4):
+            payload = {
+                "position": self.auv_pos[i] + domain.localization_noise * self.sensor_auv_noise[self.step_id, i],
+                "velocity": self.auv_vel[i].copy(),
+                "target": self.target_pos + domain.localization_noise * self.sensor_target_noise[self.step_id, i],
+                "target_cov": np.eye(2) * 0.25 ** 2,
+                "executed_command": self.prev_cmd[i].copy(),
+            }
+            self.source_updates += 2
+            self.network.send("uplink", i + 1, 0, payload, now, now, self._step_snapshot, 512)
+            self.network.send(
+                "command", 0, i + 1, {"velocity": np.asarray(command[i]).copy()},
+                now, now, self._step_snapshot, 64,
+            )
+        if learning_active:
+            self.network.send(
+                "adaptation", 1 + self.step_id % 4, 0, {"active": float(learning_active)},
+                now, now, self._step_snapshot, int(self.cfg.learning_packet_bytes),
+            )
+
+    def _communicate(self, domain):
+        super()._communicate(domain)
+        if not self.topo_spec.use_triloop or self.fusion is None:
+            return
+        end = (self.step_id + 1) * self.cfg.dt
+        aerial_obs = self.aerial_observation
+        aerial_is_new = False
+        if aerial_obs is not None and float(aerial_obs["time"]) > self._last_fused_aerial_time + 1e-9:
+            aerial_is_new = True
+            self._last_fused_aerial_time = float(aerial_obs["time"])
+            if "uav_pos" in aerial_obs:
+                self.uav_pos_known = np.asarray(aerial_obs["uav_pos"], dtype=np.float64).copy()
+
+        acoustic_z = (
+            np.mean(self._step_acoustic_targets, axis=0) if self._step_acoustic_targets else None
+        )
+        n_obs = max(1, len(self._step_acoustic_targets))
+        acoustic_sigma = 0.25 / math.sqrt(n_obs)
+        self.latest_evidence = self.fusion.step(
+            end,
+            acoustic_z=acoustic_z,
+            acoustic_sigma=acoustic_sigma,
+            aerial_obs=aerial_obs,
+            aerial_is_new=aerial_is_new,
+            cached_auv=self.cached_auv,
+            cached_auv_vel=self.cached_auv_vel,
+            auv_residual_est=self.latest_auv_residual,
+            auv_effectiveness_est=self.latest_auv_effectiveness,
+            sensor_disagreement=self.latest_sensor_disagreement,
+        )
+        # Expose causal multi-channel target state to CAMPE & telemetry.
+        self.cached_target = self.latest_evidence.target_pos.copy()
+        self.cached_target_vel = self.latest_evidence.target_vel.copy()
+
+    def plan_usv(self, planner, drift, geom):
+        if not self.topo_spec.use_usv_coopt or not self.topo_spec.use_triloop or self.latest_evidence is None:
+            return super().plan_usv(planner, drift, geom)
+
+        # Topology-aware causal USV mobility: when UAV locks target & acoustic links experience stress,
+        # pull USV toward the reachable, high-need/high-AoI AUV centroid to shorten acoustic hops
+        # and escape localized SNR drops, strictly inside the 70 m USV movement budget.
+        now = self.step_id * self.cfg.dt
+        received = self.network.received_state(now)
+        star_succ = np.array([received["edge_success"][_EDGE_TO_IDX[(0, i + 1)]] for i in range(4)], dtype=np.float64)
+        mean_aoi = float(np.mean(self.aoi))
+        mean_per = float(np.mean(self.per_ema))
+        stress = max(
+            float(np.clip((mean_per - 0.25) / 0.30, 0.0, 1.0)),
+            float(np.clip((mean_aoi - 1.20) / 2.50, 0.0, 1.0)),
+            float(np.clip((0.75 - float(np.min(star_succ))) / 0.45, 0.0, 1.0)),
+        )
+        if stress <= 0.05:
+            return super().plan_usv(planner, drift, geom)
+
+        ev = self.latest_evidence
+        vis_fresh = math.exp(-ev.uav_target_age / 3.2) if ev.uav_target_age < 100.0 else 0.0
+        pos_sigma = math.sqrt(max(float(np.trace(ev.target_cov)), 0.0))
+        uav_vis = float(np.clip(vis_fresh * np.clip(1.0 - max(0.0, pos_sigma - 1.0) / 3.5, 0.0, 1.0), 0.0, 1.0))
+
+        # Respect standard USV replanning cadence so movement budget lasts through fault window.
+        self.usv_period = self.cfg.usv_update_period
+        if self.step_id - self.last_usv_plan < self.usv_period:
+            self._advance_usv(self.usv_waypoint, budget_paced=False, urgency=stress)
+            return self.control_ratio
+        self.last_usv_plan = self.step_id
+
+        # Exclude likely offline AUVs (aoi > 12 s) from pulling USV uselessly toward a dead node.
+        alive_mask = (self.aoi < 12.0).astype(np.float64)
+        if float(np.sum(alive_mask)) < 0.5:
+            return super().plan_usv(planner, drift, geom)
+
+        need_vec = np.asarray(self.latest_needs.auv_needs, dtype=np.float64)
+        if len(need_vec) != 4:
+            need_vec = np.zeros(4, dtype=np.float64)
+        auv_w = alive_mask * (0.45 + 0.55 * (1.0 - star_succ) + 0.45 * need_vec + 0.30 * np.clip(self.aoi / 4.0, 0.0, 1.0))
+        auv_centroid = (auv_w[:, None] * self.cached_auv).sum(axis=0) / max(float(auv_w.sum()), 1e-6)
+        target_anchor_w = 0.25 * (1.0 - 0.70 * uav_vis)
+        desired = (1.0 - target_anchor_w) * auv_centroid + target_anchor_w * ev.target_pos
+        desired = np.clip(desired, 0.0, self.cfg.arena_size)
+
+        # Keep RF distance to UAV comfortable.
+        uav_xy = self.uav_pos_known[:2]
+        rf_vec = desired - uav_xy
+        rf_dist = float(np.linalg.norm(rf_vec))
+        rf_cap = 0.70 * self.settings.radio.range_m
+        if rf_dist > rf_cap:
+            desired = uav_xy + rf_vec * (rf_cap / rf_dist)
+
+        self.usv_waypoint = np.clip(desired, 0.0, self.cfg.arena_size)
+        self._advance_usv(self.usv_waypoint, budget_paced=False, urgency=stress)
+        return self.control_ratio
+
+
+def run_tridomain_topology_episode(
+    root: Path,
+    cfg: SimConfig,
+    method_key: str,
+    fault: FaultSpec,
+    seed: int,
+    *,
+    scenario: str = "source",
+    device: str = "cpu",
+    learning_checkpoint: Optional[Path] = None,
+    record: bool = True,
+) -> Dict[str, Any]:
+    """Run one matched multi-hop topology + tri-domain episode."""
+    if method_key not in TRI_TOPO_METHODS:
+        raise ValueError(f"Unknown tri-topology method: {method_key}")
+    spec = TRI_TOPO_METHODS[method_key]
+
+    if spec.topo_kind == "fixed":
+        policy = FixedTopology(seed)
+    elif spec.topo_kind == "heuristic":
+        policy = HeuristicTopology(seed)
+    elif spec.topo_kind == "learning":
+        if learning_checkpoint is None:
+            raise ValueError("learning_base requires learning_checkpoint")
+        policy = PPOTopology.load(learning_checkpoint, device=device, seed=seed)
+        policy.reset(seed)
+    elif spec.topo_kind == "hysteresis_need":
+        policy = HysteresisNeedTopology(seed)
+    else:
+        raise ValueError(f"Unknown topo_kind: {spec.topo_kind}")
+
+    env = TriDomainTopologyEnv(
+        cfg=cfg,
+        policy=policy,
+        spec=spec,
+        fault=fault,
+        seed=seed,
+        settings=TopologyConfig(visual_fusion=True),
+        record=record,
+    )
+    if spec.use_triloop:
+        tri_spec = TRI_METHODS["uav_tridomain_coopt" if spec.use_usv_coopt else "uav_full_closed_loop"]
+        controller = TriLoopController(
+            cfg=cfg,
+            method="campe",
+            checkpoint=checkpoint_path(root, "td3", 4),
+            spec=tri_spec,
+            seed=seed,
+            ablation="full",
+            device=device,
+        )
+    else:
+        controller = AdaptiveController(
+            cfg=cfg,
+            method="campe",
+            checkpoint=checkpoint_path(root, "td3", 4),
+            seed=seed,
+            device=device,
+        )
+
+    obs = env.observe(DomainConfig())
+    info = env.control_info()
+    started = time.perf_counter()
+
+    while env.step_id < cfg.max_steps:
+        domain = DomainConfig() if scenario == "source" else _domain_for(scenario, env.step_id, cfg.max_steps, 1.0)
+        if spec.use_triloop and env.latest_evidence is not None:
+            env.latest_needs = compute_auv_decision_needs(obs, env.latest_evidence, env.fusion, controller, cfg)
+            controller.set_evidence(env.latest_evidence, env.latest_needs)
+
+        action = controller.act(obs, info)
+        if spec.use_triloop:
+            env.latest_auv_residual = np.mean(controller.residual_ensemble, axis=0).copy()
+            env.latest_auv_effectiveness = float(np.mean(controller.effectiveness_ensemble))
+            env.latest_sensor_disagreement = float(controller.sensor_disagreement_score)
+
+        nxt, _, done, next_info = env.step(
+            action,
+            domain,
+            "full_mpc",
+            controller.drift_score,
+            controller.learning_active,
+        )
+        transition = env.feedback_transition(nxt)
+        if transition is not None:
+            if spec.use_triloop:
+                controller.feedback(*transition, next_info, next_evidence=env.latest_evidence)
+            else:
+                controller.feedback(*transition, next_info)
+        obs, info = nxt, next_info
+        if done:
+            break
+
+    metrics: Dict[str, Any] = {
+        **env.summary(),
+        **_capture_profiles(env, scenario),
+        "topo_method": method_key,
+        "topo_kind": spec.topo_kind,
+        "use_triloop": spec.use_triloop,
+        "use_usv_coopt": spec.use_usv_coopt,
+        "scenario": scenario,
+        "fault_family": fault.family,
+        "level": fault.level,
+        "seed": int(seed),
+        "elapsed_s": time.perf_counter() - started,
+        "physical_steps": env.step_id,
+        "switching_count": int(env.switching_count),
+        "edge_edits": int(env.edge_edits),
+        "switches_per_minute": float(env.switching_count / max(env.step_id * cfg.dt / 60.0, 1e-6)),
+        "delivery_ratio": float(env.delivered_updates / max(env.source_updates, 1)),
+        "uav_energy": float(env.uav.energy),
+        "uav_distance": float(env.uav.distance),
+        "usv_distance": float(env.usv_distance),
+        "rf_budget_ok": bool(
+            all(v <= env.settings.radio.bandwidth * cfg.dt + 1e-9 for v in env.radio.slot_bytes.values())
+        ),
+        "acoustic_budget_ok": bool(
+            all(sum(v.values()) <= cfg.total_bandwidth * cfg.dt + 1e-8 for v in env.network.slot_bytes.values())
+        ),
+    }
+    if record:
+        trace = env.trace_frame()
+        events = env.events_frame()
+        fault_end = fault.start + (30.0, 60.0, 105.0)[fault.level - 1] if fault.family == "single_link" else None
+        diag = analyze_episode(trace, events, fault_start=fault.start, fault_end=fault_end)
+        metrics.update(diag)
+        # Keep unambiguous scalar columns
+        metrics["target_error_mean"] = float(trace["target_error"].mean()) if "target_error" in trace.columns else float("nan")
+    return metrics

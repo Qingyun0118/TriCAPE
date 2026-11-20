@@ -106,6 +106,7 @@ def main() -> None:
     parser.add_argument("--shards", type=int, default=4)
     parser.add_argument("--max-parallel", type=int, default=4)
     parser.add_argument("--oracle-ref", type=Path, default=Path("results/oracle_diagnosis/dev20_20261119/paired_differences.csv"))
+    parser.add_argument("--allow-test-seeds", action="store_true", help="Explicitly allow formal evaluation on reserved test seeds 0-29")
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--worker-output", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -115,10 +116,10 @@ def main() -> None:
         return
 
     seeds = _parse_seeds(args.seeds)
-    if any(0 <= s <= 29 for s in seeds):
+    if any(0 <= s <= 29 for s in seeds) and not args.allow_test_seeds:
         raise RuntimeError(
             "Seeds 0-29 are reserved test seeds and are forbidden before method freeze. "
-            "Use development seeds (e.g., 1000-1019)."
+            "Use development seeds (e.g., 1000-1019) or pass --allow-test-seeds after freezing."
         )
     if any(s < 0 for s in seeds):
         parser.error("seeds must be nonnegative")

@@ -11,7 +11,7 @@ All baseline files remain completely untouched.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import math
 from pathlib import Path
 import time
@@ -50,6 +50,7 @@ class TriLoopSpec:
     use_current_prior: bool = False   # Channel B: thruster-gated soft current prior
     use_attrib_gate: bool = False     # Channel C: cross-domain attribution -> act & feedback
     use_need_feedback: bool = False   # Layer D: AUV decision-value need uplink
+    use_usv_coopt: bool = False       # Layer E: USV mobility + dual-plane bandwidth co-optimization
 
 
 TRI_METHODS: Dict[str, TriLoopSpec] = {
@@ -121,6 +122,17 @@ TRI_METHODS: Dict[str, TriLoopSpec] = {
         use_current_prior=True,
         use_attrib_gate=True,
         use_need_feedback=True,
+    ),
+    "uav_tridomain_coopt": TriLoopSpec(
+        name="uav_tridomain_coopt",
+        description="Complete 3-platform co-optimization: AUV needs -> joint UAV 3D + USV link-aware mobility + dual-plane bandwidth -> Channels S+A+B+C",
+        uav_mode="decision_value",
+        use_state_fusion=True,
+        use_intent=True,
+        use_current_prior=True,
+        use_attrib_gate=True,
+        use_need_feedback=True,
+        use_usv_coopt=True,
     ),
 }
 
@@ -353,6 +365,7 @@ class DecisionValueUAVPlanner:
         usv_pos: np.ndarray,
         uav_pos_known: np.ndarray,
         needs: DecisionNeeds,
+        coopt: bool = False,
     ) -> np.ndarray:
         c = self.aerial
         if mode == "follow":
@@ -401,10 +414,11 @@ class DecisionValueUAVPlanner:
         z_cmd = float(np.clip(z_cmd, c.min_altitude, c.max_altitude))
 
         # 2. Need-weighted horizontal vantage between RLS-predicted target and AUV centroid.
+        alpha_cap = 0.22 * (1.0 - evidence.uav_maneuver_conf) if (coopt and needs.n_target > 0.45) else 0.48
         alpha_c = float(np.clip(
             0.60 * needs.n_current / (needs.n_target + needs.n_intent + needs.n_current + 0.22),
             0.0,
-            0.48,
+            alpha_cap,
         ))
         if alpha_c > 0.28:
             mode_label = "joint_current"
@@ -423,6 +437,32 @@ class DecisionValueUAVPlanner:
         return best_wp
 
 
+FAULT_PROFILES: Tuple[str, ...] = (
+    "none",
+    "normal",
+    "visual_occlusion",
+    "rf_blackout",
+    "air_dual_cascade",
+    "air_water_compound",
+)
+
+
+def apply_compound_domain_fault(domain: DomainConfig, now: float, fault_profile: str) -> DomainConfig:
+    """Apply deterministic cross-domain underwater shock during [35, 65) s for compound air-water fault tests."""
+    if fault_profile != "air_water_compound" or not (35.0 <= now < 65.0):
+        return domain
+    return replace(
+        domain,
+        packet_loss=max(domain.packet_loss, 0.32),
+        burst_loss=max(domain.burst_loss, 0.72),
+        channel_shadow=max(domain.channel_shadow, 0.65),
+        localization_noise=max(domain.localization_noise, 1.85),
+        localization_bias_x=domain.localization_bias_x + 2.2,
+        localization_bias_y=domain.localization_bias_y - 1.8,
+        sensor_fault=max(domain.sensor_fault, 0.12),
+    )
+
+
 class TriLoopEnv(LegacyAerialEnv):
     """Causal tri-domain environment extending LegacyAerialEnv without modifying it."""
 
@@ -432,8 +472,12 @@ class TriLoopEnv(LegacyAerialEnv):
         spec: TriLoopSpec,
         aerial_config: Optional[LegacyAerialConfig] = None,
         seed: int = 0,
+        fault_profile: str = "none",
     ):
+        if fault_profile not in FAULT_PROFILES:
+            raise ValueError(f"Unknown fault_profile: {fault_profile}")
         self.spec = spec
+        self.fault_profile = fault_profile
         self.fusion: Optional[CrossDomainFusionHub] = None
         self.uav_planner: Optional[DecisionValueUAVPlanner] = None
         self.latest_evidence: Optional[CausalEvidence] = None
@@ -448,6 +492,15 @@ class TriLoopEnv(LegacyAerialEnv):
         self.evidence_bytes = 0.0
         self.slot_budget_ok = True
         super().__init__(cfg, aerial_config=aerial_config, seed=seed)
+
+    def _air_fault(self, name: str, now: float) -> bool:
+        if self.fault_profile in {"air_dual_cascade", "air_water_compound"}:
+            if name == "visual_occlusion":
+                return 30.0 <= now < 60.0
+            if name == "rf_blackout":
+                return 40.0 <= now < 70.0
+            return False
+        return super()._air_fault(name, now)
 
     def reset(self):
         obs = super().reset()
@@ -506,6 +559,7 @@ class TriLoopEnv(LegacyAerialEnv):
                     usv_pos=self.usv_pos,
                     uav_pos_known=self.uav_pos_known,
                     needs=self.latest_needs,
+                    coopt=self.spec.use_usv_coopt,
                 )
                 if self.spec.uav_mode == "decision_value" and self._last_planned_waypoint is not None:
                     prev_wp = self._last_planned_waypoint
@@ -562,6 +616,221 @@ class TriLoopEnv(LegacyAerialEnv):
             blackout=blackout,
         )
 
+    def plan_usv(self, planner: str, drift: float, geom: Dict[str, float]) -> float:
+        if not self.spec.use_usv_coopt or planner != "full_mpc" or self.latest_evidence is None:
+            return super().plan_usv(planner, drift, geom)
+
+        c = self.cfg
+        mean_per = float(np.mean(self.per_ema))
+        max_per = float(np.max(self.per_ema))
+        mean_aoi = float(np.mean(self.aoi))
+        max_aoi = float(np.max(self.aoi))
+        link_stress = max(
+            float(np.clip((mean_per - 0.30) / 0.24, 0.0, 1.0)),
+            float(np.clip((max_per - 0.45) / 0.28, 0.0, 1.0)) if mean_per >= 0.27 else 0.0,
+            float(np.clip((mean_aoi - 0.85) / 0.85, 0.0, 1.0)),
+            float(np.clip((max_aoi - 1.45) / 1.35, 0.0, 1.0)),
+        )
+        # When acoustic links are already clean, preserve exact baseline USV planning
+        # so clean-communication scenarios experience zero perturbation.
+        if link_stress <= 1e-6:
+            return super().plan_usv(planner, drift, geom)
+
+        ev = self.latest_evidence
+        needs = self.latest_needs
+        self.active_planner = planner
+
+        # Strictly causal risk & aerial coverage confidence (never reads privileged geom/truth).
+        est_geom = _estimated_geometry(self.cached_auv, ev.target_pos, c)
+        centroid_offset = float(np.linalg.norm(ev.target_pos - np.mean(self.cached_auv, axis=0)))
+        gap_risk = float(np.clip(est_geom["max_gap"] / (1.8 * ideal_gap(c.n_auv)), 0.0, 1.5))
+        radial_risk = float(np.clip(est_geom["radius_error"] / (2.0 * c.radial_tolerance), 0.0, 1.5))
+        causal_risk = float(np.clip(0.45 * gap_risk + 0.35 * radial_risk + 0.20 * centroid_offset / 18.0, 0.0, 1.5))
+        target_speed_ratio = float(np.linalg.norm(ev.target_vel) / max(c.target_max_speed, 1e-6))
+        self.planner_target_speed_history.append(target_speed_ratio)
+        planning_risk = float(np.clip(causal_risk + 0.12 * target_speed_ratio + 0.08 * drift, 0.0, 1.5))
+
+        # Aerial visual lock confidence: drops smoothly to 0 during occlusion or RF blackout.
+        vis_fresh = math.exp(-ev.uav_target_age / 3.2) if ev.uav_target_age < 100.0 else 0.0
+        pos_sigma = math.sqrt(max(float(np.trace(ev.target_cov)), 0.0))
+        uav_vis_conf = float(np.clip(vis_fresh * np.clip(1.0 - max(0.0, pos_sigma - 1.0) / 3.5, 0.0, 1.0), 0.0, 1.0))
+
+        # 1. Cross-domain work-conserving acoustic bandwidth allocation within [min, max].
+        calm_relief = 0.85 * float(np.clip((ev.uav_calm_conf - 0.55) / 0.35, 0.0, 1.0))
+        alloc_pressure = max(link_stress, calm_relief, 0.40 * float(np.clip(planning_risk, 0.0, 1.0)))
+        self.control_ratio = float(np.clip(
+            c.mpc_control_ratio_min + (c.mpc_control_ratio_max - c.mpc_control_ratio_min) * alloc_pressure,
+            c.mpc_control_ratio_min,
+            c.mpc_control_ratio_max,
+        ))
+
+        # 2. Keep standard replanning cadence (usv_update_period = 5) so obs["phase"]
+        # and acoustic byte accounting stay strictly aligned with baseline full_mpc.
+        remaining_budget = max(0.0, c.usv_movement_budget - self.usv_distance)
+        remaining_steps = max(1, c.max_steps - self.step_id)
+        self.usv_period = c.usv_update_period
+        self.usv_period_history.append(float(self.usv_period))
+
+        if self.step_id - self.last_usv_plan < self.usv_period:
+            return self.control_ratio
+        self.last_usv_plan = self.step_id
+
+        # 3. Aerial-released USV candidate generation (need-weighted AUV centroid + shadow-clear + RLS lead).
+        auv_needs = np.asarray(needs.auv_needs, dtype=np.float64)
+        if len(auv_needs) != c.n_auv:
+            auv_needs = np.zeros(c.n_auv, dtype=np.float64)
+        auv_weights = 0.25 + 0.55 * auv_needs + 0.70 * self.per_ema + 0.35 * np.clip(self.aoi / 2.5, 0.0, 1.0)
+        auv_weights = auv_weights / max(float(np.sum(auv_weights)), 1e-6)
+        auv_weighted = np.sum(auv_weights[:, None] * self.cached_auv, axis=0)
+        auv_mean = np.mean(self.cached_auv, axis=0)
+
+        # Release USV from chasing target when UAV holds strong visual lock.
+        target_anchor_w = 0.38 * (1.0 - 0.75 * uav_vis_conf)
+        center = (1.0 - target_anchor_w) * auv_weighted + target_anchor_w * ev.target_pos
+        delta_h = ev.delta_traj[min(c.prediction_horizon, len(ev.delta_traj) - 1)]
+        lead_center = np.clip(center + 0.85 * delta_h, 3.0, c.arena_size - 3.0)
+
+        base_offsets = np.array(
+            [(x, y) for x in (-20.0, -10.0, 0.0, 10.0, 20.0) for y in (-20.0, -10.0, 0.0, 10.0, 20.0)],
+            dtype=np.float64,
+        )
+        lead_offsets = np.array(
+            [(x, y) for x in (-14.0, 0.0, 14.0) for y in (-14.0, 0.0, 14.0)],
+            dtype=np.float64,
+        )
+
+        # Explicit shadow-avoidance candidates pushed radially away from known bathymetric shadow centers.
+        shadow_centers = np.array([[68.0, 118.0], [138.0, 76.0]], dtype=np.float64)
+        shadow_escape_pts = []
+        for anchor_pt in (auv_weighted, lead_center):
+            dists = np.linalg.norm(shadow_centers - anchor_pt[None, :], axis=1)
+            sc_idx = int(np.argmin(dists))
+            away_vec = anchor_pt - shadow_centers[sc_idx]
+            norm_a = float(np.linalg.norm(away_vec))
+            u_away = away_vec / norm_a if norm_a > 1e-6 else np.array([1.0, 0.0], dtype=np.float64)
+            for push in (16.0, 28.0):
+                shadow_escape_pts.append(np.clip(anchor_pt + push * u_away, 3.0, c.arena_size - 3.0))
+
+        candidates = np.concatenate([
+            np.clip(center[None, :] + base_offsets, 3.0, c.arena_size - 3.0),
+            np.clip(lead_center[None, :] + lead_offsets, 3.0, c.arena_size - 3.0),
+            np.asarray(shadow_escape_pts, dtype=np.float64),
+            np.clip(auv_weighted[None, :], 3.0, c.arena_size - 3.0),
+            np.clip(auv_mean[None, :], 3.0, c.arena_size - 3.0),
+            self.usv_pos[None, :],
+        ], axis=0)
+        stay_index = len(candidates) - 1
+        baseline_count = len(base_offsets)
+
+        # 4. Evaluate joint air-surface-subsea objective along causal RLS trajectory.
+        rf_range = float(self.aerial_config.radio.range_m)
+        uav_anchor_xy = self.uav_pos_known[:2] if uav_vis_conf > 0.2 else ev.target_pos
+        horizon = max(1, int(c.prediction_horizon))
+        budget_scarcity = float(np.clip(22.0 / max(remaining_budget, 4.0), 0.35, 3.0))
+
+        raw_feats = np.zeros((len(candidates), 7), dtype=np.float64)
+        for idx, cand in enumerate(candidates):
+            move = float(np.linalg.norm(cand - self.usv_pos))
+            fim = self._fim(cand, self.cached_auv)
+            cur_links = self._prospective_link_quality(cand, self.cached_auv)
+            need_fresh_now = float(np.dot(auv_weights, cur_links))
+            worst_fresh_now = float(np.min(cur_links))
+
+            # Multi-step RLS-guided formation & link rollout.
+            pred_auv = self.cached_auv.copy()
+            fut_need_fresh = 0.0
+            fut_worst_fresh = 0.0
+            fut_form = 0.0
+            for h in range(1, horizon + 1):
+                pred_target = ev.target_pos + ev.delta_traj[min(h, len(ev.delta_traj) - 1)]
+                rel_now = pred_auv - pred_target[None, :]
+                angles = np.mod(np.arctan2(rel_now[:, 1], rel_now[:, 0]), 2.0 * math.pi)
+                order = np.argsort(angles)
+                unwrapped = np.unwrap(angles[order])
+                anchor_ang = float(np.median(unwrapped - np.arange(c.n_auv) * ideal_gap(c.n_auv)))
+                desired_angles = anchor_ang + np.arange(c.n_auv) * ideal_gap(c.n_auv)
+                desired = np.zeros_like(pred_auv)
+                desired[order] = pred_target + c.desired_radius * np.stack(
+                    [np.cos(desired_angles), np.sin(desired_angles)], axis=1
+                )
+                links_h = self._prospective_link_quality(cand, pred_auv)
+                resp = 0.055 + 0.285 * links_h
+                pred_auv = pred_auv + resp[:, None] * (desired - pred_auv)
+                rel = pred_auv - pred_target[None, :]
+                rr = np.linalg.norm(rel, axis=1)
+                fut_need_fresh += float(np.dot(auv_weights, links_h))
+                fut_worst_fresh += float(np.min(links_h))
+                fut_form -= 0.25 * float(np.mean(np.abs(rr - c.desired_radius))) / c.desired_radius
+            fut_need_fresh /= horizon
+            fut_worst_fresh /= horizon
+            fut_form /= horizon
+
+            # Air-surface RF link margin penalty (soft knee at 0.68 * rf_range).
+            rf_dist = float(np.linalg.norm(cand - uav_anchor_xy))
+            rf_pen = max(0.0, rf_dist - 0.68 * rf_range) / max(0.32 * rf_range, 1.0)
+            move_pen = (move / 24.0) * budget_scarcity
+
+            raw_feats[idx] = (
+                need_fresh_now,
+                worst_fresh_now,
+                fut_need_fresh,
+                fut_worst_fresh,
+                fim,
+                fut_form,
+                -(0.35 * rf_pen + 0.12 * move_pen),
+            )
+
+        # Normalize FIM & rollout formation cleanly; keep link probabilities in natural [0, 1] scale!
+        fim_med = float(np.median(raw_feats[:, 4]))
+        fim_std = float(np.std(raw_feats[:, 4])) + 1e-6
+        fim_norm = np.clip((raw_feats[:, 4] - fim_med) / fim_std, -3.0, 3.0)
+
+        form_med = float(np.median(raw_feats[:, 5]))
+        form_std = float(np.std(raw_feats[:, 5])) + 1e-6
+        form_norm = np.clip((raw_feats[:, 5] - form_med) / form_std, -3.0, 3.0)
+
+        # Effective forecast confidence lifted by causal UAV visual lock!
+        acoustic_conf = float(np.clip(math.exp(-mean_aoi / 2.2) * (1.0 - mean_per), 0.0, 1.0))
+        eff_conf = max(acoustic_conf, 0.85 * uav_vis_conf)
+
+        # When UAV locks target, relax FIM weight and focus USV directly on acoustic freshness & shadow escape.
+        w_fim = 0.055 * (1.0 - 0.65 * uav_vis_conf) + 0.045 * (1.0 - eff_conf)
+        w_link = 1.0 + 0.80 * link_stress
+        scores = (
+            w_link * (1.05 * raw_feats[:, 0] + 0.95 * raw_feats[:, 1] + 0.85 * raw_feats[:, 2] + 0.75 * raw_feats[:, 3])
+            + w_fim * fim_norm
+            + 0.06 * eff_conf * form_norm
+            + raw_feats[:, 6]
+        )
+
+        best_idx = int(np.argmax(scores))
+        fim_idx = int(np.argmax(raw_feats[:baseline_count, 4]))
+
+        # Only fall back toward FIM when BOTH acoustic AND aerial confidence collapse (double-blind safety).
+        double_blind = eff_conf < 0.28
+        if double_blind:
+            desired_usv = 0.72 * candidates[fim_idx] + 0.28 * candidates[best_idx]
+        else:
+            stay_link = raw_feats[stay_index, 0] + 0.7 * raw_feats[stay_index, 1]
+            best_link = raw_feats[best_idx, 0] + 0.7 * raw_feats[best_idx, 1]
+            if link_stress < 0.18 and (best_link - stay_link) < 0.012 and raw_feats[stay_index, 1] > 0.88:
+                desired_usv = self.usv_pos.copy()
+            else:
+                coopt_gain = float(np.clip(0.35 + 0.50 * max(uav_vis_conf, link_stress), 0.28, 0.85))
+                desired_usv = (1.0 - coopt_gain) * candidates[fim_idx] + coopt_gain * candidates[best_idx]
+
+        self.full_mpc_fallback_active = double_blind
+        self.full_mpc_fallback_history.append(float(double_blind))
+        self.full_mpc_residual_history.append(float(not double_blind))
+        self.full_mpc_terminal_link_history.append(0.0)
+        self.usv_waypoint = desired_usv.copy()
+        self._advance_usv(
+            self.usv_waypoint,
+            budget_paced=(planner == "full_mpc" and c.mpc_budget_pacing),
+            urgency=planning_risk,
+        )
+        return self.control_ratio
+
     def _communicate(self, domain: DomainConfig) -> None:
         if not self.spec.use_need_feedback:
             super()._communicate(domain)
@@ -617,20 +886,52 @@ class TriLoopEnv(LegacyAerialEnv):
                 + max(0.0, c.mpc_geometry_priority_weight) * geometry_priority
                 + 0.45 * need_vec
             )
-            priority_order = list(np.argsort(-priority_score))
-            while remaining > 0:
-                assigned = False
-                for index in priority_order:
-                    if attempt_budget[index] >= c.max_retransmissions:
-                        continue
-                    attempt_budget[index] += 1
+            if self.spec.use_usv_coopt and (
+                float(np.mean(self.per_ema)) >= 0.30
+                or (float(np.max(self.per_ema)) >= 0.45 and float(np.mean(self.per_ema)) >= 0.27)
+            ):
+                # Marginal-utility retransmission slot allocation: start from 1 base slot per AUV
+                # so high-need / shadowed AUVs can receive up to max_retransmissions=3 attempts
+                # inside the exact same packet_capacity budget.
+                base_slots = min(1, packet_capacity // max(c.n_auv, 1))
+                attempt_budget = np.full(c.n_auv, base_slots, dtype=np.int64)
+                remaining = max(0, packet_capacity - int(np.sum(attempt_budget)))
+                est_dist = np.linalg.norm(self.cached_auv - self.usv_pos[None, :], axis=1)
+                est_ac_loss = np.clip((est_dist / c.acoustic_range) ** 2, 0.0, 0.62)
+                p_loss_est = np.clip(0.68 * self.per_ema + 0.32 * est_ac_loss, 0.08, 0.95)
+                auv_value = 0.40 + 0.55 * priority_score
+                while remaining > 0:
+                    best_i = -1
+                    best_gain = -1.0
+                    for i in range(c.n_auv):
+                        if attempt_budget[i] >= c.max_retransmissions:
+                            continue
+                        # Marginal delivery gain of adding one more attempt to AUV i.
+                        marg_p = (p_loss_est[i] ** int(attempt_budget[i])) * (1.0 - p_loss_est[i])
+                        gain = float(marg_p * auv_value[i])
+                        if gain > best_gain:
+                            best_gain = gain
+                            best_i = i
+                    if best_i < 0:
+                        break
+                    attempt_budget[best_i] += 1
                     remaining -= 1
                     priority_extras += 1
-                    assigned = True
-                    if remaining <= 0:
+            else:
+                priority_order = list(np.argsort(-priority_score))
+                while remaining > 0:
+                    assigned = False
+                    for index in priority_order:
+                        if attempt_budget[index] >= c.max_retransmissions:
+                            continue
+                        attempt_budget[index] += 1
+                        remaining -= 1
+                        priority_extras += 1
+                        assigned = True
+                        if remaining <= 0:
+                            break
+                    if not assigned:
                         break
-                if not assigned:
-                    break
         if self.active_planner == "full_mpc":
             self.full_mpc_priority_extra_history.append(float(priority_extras))
         step_packet_attempts = 0
@@ -922,7 +1223,13 @@ class TriLoopController(AdaptiveController):
         own = np.asarray(obs["self_pos"], dtype=np.float64)
         target = np.asarray(obs["target_pos"], dtype=np.float64)
         mean_aoi = float(np.mean(obs["aoi"]))
-        lead_time = float(np.clip(0.75 + 1.10 * mean_aoi, 0.65, 2.0))
+        mean_per = float(np.mean(obs["per"]))
+        if self.spec.use_usv_coopt and mean_per >= 0.32:
+            tgt_speed_ratio = min(1.0, float(np.linalg.norm(self.evidence.target_vel)) / max(cfg.target_max_speed, 1e-6))
+            eff_aoi = max(mean_aoi, 0.50 * self.evidence.uav_maneuver_conf + 0.35 * tgt_speed_ratio)
+            lead_time = float(np.clip(0.75 + 1.10 * eff_aoi, 0.65, 2.0))
+        else:
+            lead_time = float(np.clip(0.75 + 1.10 * mean_aoi, 0.65, 2.0))
         incoherent_manoeuvre = float(np.clip(
             self.maneuver_pressure_score
             * (1.0 - self.kinematic_coherence_score)
@@ -1344,13 +1651,22 @@ def run_triloop_episode(
     strength: float = 1.0,
     device: Optional[str] = None,
     aerial_config: Optional[LegacyAerialConfig] = None,
+    fault_profile: str = "none",
 ) -> Dict[str, Any]:
     """Run one matched causal tri-domain episode."""
     if method_key not in TRI_METHODS:
         raise ValueError(f"Unknown tri-loop method: {method_key}")
+    if fault_profile not in FAULT_PROFILES:
+        raise ValueError(f"Unknown fault_profile: {fault_profile}")
     spec = TRI_METHODS[method_key]
-    settings = aerial_config or LegacyAerialConfig()
-    env = TriLoopEnv(cfg, spec=spec, aerial_config=settings, seed=seed)
+    if aerial_config is not None:
+        settings = aerial_config
+    elif fault_profile in {"visual_occlusion", "rf_blackout"}:
+        settings = replace(LegacyAerialConfig(), fault=fault_profile)
+    else:
+        settings = LegacyAerialConfig()
+    env_fault = fault_profile if fault_profile in {"air_dual_cascade", "air_water_compound"} else "none"
+    env = TriLoopEnv(cfg, spec=spec, aerial_config=settings, seed=seed, fault_profile=env_fault)
     obs = env.reset()
     info = _initial_info(env)
     controller = TriLoopController(
@@ -1377,7 +1693,9 @@ def run_triloop_episode(
     wall_start = time.perf_counter()
     while env.step_id < cfg.max_steps:
         step_idx = env.step_id
+        now = step_idx * cfg.dt
         domain = _domain_for(scenario, step_idx, cfg.max_steps, strength)
+        domain = apply_compound_domain_fault(domain, now, env_fault)
         phys_unchanged = is_physically_unchanged(domain)
         true_mean_current = np.mean(env._current(domain), axis=0)
 
@@ -1437,6 +1755,23 @@ def run_triloop_episode(
     metrics.update(_capture_profiles(env, scenario))
     metrics.update(controller.summary())
     metrics.update(env.aerial_summary())
+    scores_arr = np.asarray(env.score_history, dtype=np.float64)
+    t_steps = np.arange(len(scores_arr), dtype=np.float64) * cfg.dt
+    resolved_fault = env_fault if env_fault != "none" else settings.fault
+    fault_end_t = 70.0 if resolved_fault in {"air_dual_cascade", "air_water_compound"} else 60.0
+    pre_mask = t_steps < 30.0
+    dur_mask = (t_steps >= 30.0) & (t_steps < fault_end_t)
+    post_mask = t_steps >= fault_end_t
+    pre_score = float(np.mean(scores_arr[pre_mask])) if np.any(pre_mask) else float("nan")
+    dur_score = float(np.mean(scores_arr[dur_mask])) if np.any(dur_mask) else float("nan")
+    post_score = float(np.mean(scores_arr[post_mask])) if np.any(post_mask) else float("nan")
+    post_rec_time = float("nan")
+    if np.any(post_mask):
+        post_scores = scores_arr[post_mask]
+        post_times = t_steps[post_mask] - fault_end_t
+        hit = np.where(post_scores >= 0.65)[0]
+        post_rec_time = float(post_times[hit[0]]) if len(hit) > 0 else float(post_times[-1] + cfg.dt)
+
     metrics.update({
         "tri_method": method_key,
         "uav_mode": spec.uav_mode,
@@ -1449,6 +1784,11 @@ def run_triloop_episode(
         "n_auv": int(cfg.n_auv),
         "strength": float(strength),
         "air_fault": settings.fault,
+        "fault_profile": resolved_fault,
+        "pre_fault_score": pre_score,
+        "during_fault_score": dur_score,
+        "post_fault_score": post_score,
+        "post_fault_recovery_time": post_rec_time,
         "recovery_time": _recovery_time(env.score_history, scenario, cfg.dt),
         "wall_time": time.perf_counter() - wall_start,
         "target_pos_rmse": float(np.mean(target_pos_errors)) if target_pos_errors else 0.0,
