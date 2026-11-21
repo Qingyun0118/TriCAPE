@@ -92,6 +92,43 @@ def _run_worker(args: argparse.Namespace) -> None:
     pd.DataFrame(rows).to_csv(shard_out, index=False)
 
 
+def _expected_keys(
+    seeds: Sequence[int], scenarios: Sequence[str], methods: Sequence[str]
+) -> set[tuple[int, str, str]]:
+    return {(int(s), str(sc), str(m)) for s in seeds for sc in scenarios for m in methods}
+
+
+def _shard_matches(
+    shard_csv: Path, seeds: Sequence[int], scenarios: Sequence[str], methods: Sequence[str]
+) -> bool:
+    if not shard_csv.is_file():
+        return False
+    try:
+        sdf = pd.read_csv(shard_csv, usecols=["seed", "scenario", "tri_method"])
+    except Exception:
+        return False
+    expected = _expected_keys(seeds, scenarios, methods)
+    if len(sdf) != len(expected):
+        return False
+    actual = {(int(r.seed), str(r.scenario), str(r.tri_method)) for r in sdf.itertuples(index=False)}
+    return actual == expected
+
+
+def _verify_freeze_manifest(root: Path, device: torch.device, manifest_path: Path) -> None:
+    if not manifest_path.is_file():
+        raise RuntimeError(f"Freeze manifest not found: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    current = runtime_metadata(root, device)
+    expected_src = manifest.get("source_hashes")
+    expected_ckpt = manifest.get("checkpoint_hashes")
+    if not isinstance(expected_src, dict) or expected_src != current["source_hashes"]:
+        raise RuntimeError(
+            "Source hashes do not match --freeze-manifest; re-freeze after final code changes."
+        )
+    if expected_ckpt is not None and expected_ckpt != current["checkpoint_hashes"]:
+        raise RuntimeError("Checkpoint hashes do not match --freeze-manifest.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent)
@@ -107,26 +144,47 @@ def main() -> None:
     parser.add_argument("--max-parallel", type=int, default=4)
     parser.add_argument("--oracle-ref", type=Path, default=Path("results/oracle_diagnosis/dev20_20261119/paired_differences.csv"))
     parser.add_argument("--allow-test-seeds", action="store_true", help="Explicitly allow formal evaluation on reserved test seeds 0-29")
+    parser.add_argument("--freeze-manifest", type=Path, help="Frozen source/checkpoint hash manifest required when running reserved test seeds 0-29")
+    parser.add_argument("--write-freeze-manifest", type=Path, help="Write current source & checkpoint hash manifest and exit")
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--worker-output", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    root = args.root.resolve()
+    if args.write_freeze_manifest is not None:
+        device = resolve_device(args.device)
+        meta = runtime_metadata(root, device)
+        manifest = {
+            "source_hashes": meta["source_hashes"],
+            "checkpoint_hashes": meta["checkpoint_hashes"],
+            "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        write_json(args.write_freeze_manifest.resolve(), manifest)
+        print(f"Wrote freeze manifest to {args.write_freeze_manifest.resolve()}", flush=True)
+        return
+
+    seeds = _parse_seeds(args.seeds)
+    if any(s < 0 for s in seeds):
+        parser.error("seeds must be nonnegative")
+    if args.max_steps is not None and args.max_steps < 1:
+        parser.error("max-steps must be positive")
+    uses_reserved_test = any(0 <= s <= 29 for s in seeds)
+    if uses_reserved_test and not args.allow_test_seeds:
+        raise RuntimeError(
+            "Seeds 0-29 are reserved test seeds and are forbidden before method freeze. "
+            "Use development seeds (e.g., 1000-1019) or pass --allow-test-seeds --freeze-manifest <path> after freezing."
+        )
+    if uses_reserved_test and not args.report_only:
+        if args.freeze_manifest is None:
+            raise RuntimeError(
+                "Formal evaluation on reserved test seeds 0-29 requires --freeze-manifest <path>."
+            )
+        _verify_freeze_manifest(root, resolve_device(args.device), args.freeze_manifest.resolve())
 
     if args.worker_output is not None:
         _run_worker(args)
         return
 
-    seeds = _parse_seeds(args.seeds)
-    if any(0 <= s <= 29 for s in seeds) and not args.allow_test_seeds:
-        raise RuntimeError(
-            "Seeds 0-29 are reserved test seeds and are forbidden before method freeze. "
-            "Use development seeds (e.g., 1000-1019) or pass --allow-test-seeds after freezing."
-        )
-    if any(s < 0 for s in seeds):
-        parser.error("seeds must be nonnegative")
-    if args.max_steps is not None and args.max_steps < 1:
-        parser.error("max-steps must be positive")
-
-    root = args.root.resolve()
     output = create_run_directory(root, "triloop", args.output)
     oracle_ref = args.oracle_ref if args.oracle_ref.is_absolute() else root / args.oracle_ref
 
@@ -176,8 +234,8 @@ def main() -> None:
 
     if len(shard_groups) == 1 or args.max_parallel <= 1:
         for i, (shard_seeds, shard_csv) in enumerate(zip(shard_groups, shard_csvs)):
-            if shard_csv.is_file():
-                print(f"[shard {i}] reusing {shard_csv.name}", flush=True)
+            if _shard_matches(shard_csv, shard_seeds, scenarios, methods):
+                print(f"[shard {i}] reusing verified {shard_csv.name}", flush=True)
                 continue
             worker_args = argparse.Namespace(
                 root=root,
@@ -198,7 +256,7 @@ def main() -> None:
         pending = [
             (i, shard_seeds, shard_csv)
             for i, (shard_seeds, shard_csv) in enumerate(zip(shard_groups, shard_csvs))
-            if not shard_csv.is_file()
+            if not _shard_matches(shard_csv, shard_seeds, scenarios, methods)
         ]
         active = {}
         try:
@@ -218,6 +276,10 @@ def main() -> None:
                         "--methods", *methods,
                         "--worker-output", str(shard_csv),
                     ]
+                    if args.allow_test_seeds:
+                        cmd.append("--allow-test-seeds")
+                    if args.freeze_manifest is not None:
+                        cmd.extend(["--freeze-manifest", str(args.freeze_manifest.resolve())])
                     if args.max_steps is not None:
                         cmd.extend(["--max-steps", str(args.max_steps)])
                     proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, text=True, env=child_env)
@@ -246,9 +308,14 @@ def main() -> None:
                     log_file.close()
 
     df = pd.concat([pd.read_csv(p) for p in shard_csvs], ignore_index=True)
-    expected_rows = len(seeds) * len(scenarios) * len(methods)
-    if len(df) != expected_rows:
-        raise RuntimeError(f"Row count mismatch: got {len(df)}, expected {expected_rows}")
+    expected = _expected_keys(seeds, scenarios, methods)
+    if len(df) != len(expected):
+        raise RuntimeError(f"Row count mismatch: got {len(df)}, expected {len(expected)}")
+    actual_keys = {(int(r.seed), str(r.scenario), str(r.tri_method)) for r in df[["seed", "scenario", "tri_method"]].itertuples(index=False)}
+    if actual_keys != expected:
+        missing = len(expected - actual_keys)
+        extra = len(actual_keys - expected)
+        raise RuntimeError(f"Shard merge key mismatch: missing={missing}, extra={extra}, duplicates={len(df) - len(actual_keys)}")
     df.to_csv(output / "metrics.csv", index=False)
 
     after = frozen_checkpoints(root, ("td3_4auv.pt",))

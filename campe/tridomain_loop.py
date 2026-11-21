@@ -366,6 +366,7 @@ class DecisionValueUAVPlanner:
         uav_pos_known: np.ndarray,
         needs: DecisionNeeds,
         coopt: bool = False,
+        link_stress: float = 0.0,
     ) -> np.ndarray:
         c = self.aerial
         if mode == "follow":
@@ -414,7 +415,11 @@ class DecisionValueUAVPlanner:
         z_cmd = float(np.clip(z_cmd, c.min_altitude, c.max_altitude))
 
         # 2. Need-weighted horizontal vantage between RLS-predicted target and AUV centroid.
-        alpha_cap = 0.22 * (1.0 - evidence.uav_maneuver_conf) if (coopt and needs.n_target > 0.45) else 0.48
+        alpha_cap = (
+            0.22 * (1.0 - evidence.uav_maneuver_conf)
+            if (coopt and link_stress > 1e-6 and needs.n_target > 0.45)
+            else 0.48
+        )
         alpha_c = float(np.clip(
             0.60 * needs.n_current / (needs.n_target + needs.n_intent + needs.n_current + 0.22),
             0.0,
@@ -536,6 +541,80 @@ class TriLoopEnv(LegacyAerialEnv):
         )
         return obs
 
+    def _causal_target_pos(self) -> np.ndarray:
+        if self.spec.use_state_fusion and self.latest_evidence is not None:
+            return self.latest_evidence.target_pos
+        return self.cached_target
+
+    def _causal_geometry(self) -> Dict[str, float]:
+        c = self.cfg
+        target = self._causal_target_pos()
+        rel = self.cached_auv - target[None, :]
+        radii = np.linalg.norm(rel, axis=1)
+        angles = np.mod(np.arctan2(rel[:, 1], rel[:, 0]), 2.0 * math.pi)
+        ordered = np.sort(angles)
+        gaps = np.diff(np.r_[ordered, ordered[0] + 2.0 * math.pi])
+        max_gap = float(np.max(gaps))
+        radius_error = float(np.mean(np.abs(radii - c.desired_radius)))
+        pair = self.cached_auv[:, None, :] - self.cached_auv[None, :, :]
+        dist = np.linalg.norm(pair + np.eye(c.n_auv)[:, :, None] * 1e6, axis=2)
+        min_pair = float(np.min(dist))
+        radial_score = math.exp(-radius_error / max(c.radial_tolerance, 1e-6))
+        gap_excess = max(0.0, max_gap / ideal_gap(c.n_auv) - 1.0)
+        gap_score = math.exp(-1.35 * gap_excess)
+        safety_score = min(1.0, min_pair / c.safety_distance)
+        score = float(0.48 * radial_score + 0.42 * gap_score + 0.10 * safety_score)
+        target_inside = bool(max_gap <= math.pi + 1e-8)
+        stable = (
+            max_gap <= c.capture_gap_multiplier * ideal_gap(c.n_auv)
+            and radius_error <= c.radial_tolerance
+            and target_inside
+            and min_pair >= c.collision_distance
+        )
+        return {
+            "max_gap": max_gap,
+            "radius_error": radius_error,
+            "min_pair": min_pair,
+            "score": score,
+            "target_inside": float(target_inside),
+            "stable": float(stable),
+        }
+
+    def _escape_risk(self, geom: Dict[str, float]) -> float:
+        if self.spec.name == "baseline":
+            return super()._escape_risk(geom)
+        target = self._causal_target_pos()
+        centroid_offset = float(np.linalg.norm(target - np.mean(self.cached_auv, axis=0)))
+        gap_risk = float(np.clip(geom["max_gap"] / (1.8 * ideal_gap(self.cfg.n_auv)), 0.0, 1.5))
+        radial_risk = float(np.clip(geom["radius_error"] / (2.0 * self.cfg.radial_tolerance), 0.0, 1.5))
+        return float(np.clip(0.45 * gap_risk + 0.35 * radial_risk + 0.20 * centroid_offset / 18.0, 0.0, 1.5))
+
+    def causal_control_info(self) -> Dict[str, float]:
+        geom = self._causal_geometry()
+        return {
+            **geom,
+            "risk": self._escape_risk(geom),
+            "aoi": float(np.mean(self.aoi)),
+            "per": float(np.mean(self.per_ema)),
+            "control_ratio": float(self.control_ratio),
+            "current_displacement_x": 0.0,
+            "current_displacement_y": 0.0,
+        }
+
+    def _link_stress(self) -> float:
+        if not self.spec.use_usv_coopt:
+            return 0.0
+        mean_per = float(np.mean(self.per_ema))
+        max_per = float(np.max(self.per_ema))
+        mean_aoi = float(np.mean(self.aoi))
+        max_aoi = float(np.max(self.aoi))
+        return max(
+            float(np.clip((mean_per - 0.30) / 0.24, 0.0, 1.0)),
+            float(np.clip((max_per - 0.45) / 0.28, 0.0, 1.0)) if mean_per >= 0.27 else 0.0,
+            float(np.clip((mean_aoi - 0.85) / 0.85, 0.0, 1.0)),
+            float(np.clip((max_aoi - 1.45) / 1.35, 0.0, 1.0)),
+        )
+
     def _prepare_air(self, domain: DomainConfig, now: float) -> None:
         if self.spec.name == "baseline":
             super()._prepare_air(domain, now)
@@ -560,6 +639,7 @@ class TriLoopEnv(LegacyAerialEnv):
                     uav_pos_known=self.uav_pos_known,
                     needs=self.latest_needs,
                     coopt=self.spec.use_usv_coopt,
+                    link_stress=self._link_stress(),
                 )
                 if self.spec.uav_mode == "decision_value" and self._last_planned_waypoint is not None:
                     prev_wp = self._last_planned_waypoint
@@ -617,24 +697,21 @@ class TriLoopEnv(LegacyAerialEnv):
         )
 
     def plan_usv(self, planner: str, drift: float, geom: Dict[str, float]) -> float:
-        if not self.spec.use_usv_coopt or planner != "full_mpc" or self.latest_evidence is None:
+        if self.spec.name == "baseline":
             return super().plan_usv(planner, drift, geom)
+
+        causal_geom = self._causal_geometry()
+        if not self.spec.use_usv_coopt or planner != "full_mpc" or self.latest_evidence is None:
+            return super().plan_usv(planner, drift, causal_geom)
 
         c = self.cfg
         mean_per = float(np.mean(self.per_ema))
-        max_per = float(np.max(self.per_ema))
         mean_aoi = float(np.mean(self.aoi))
-        max_aoi = float(np.max(self.aoi))
-        link_stress = max(
-            float(np.clip((mean_per - 0.30) / 0.24, 0.0, 1.0)),
-            float(np.clip((max_per - 0.45) / 0.28, 0.0, 1.0)) if mean_per >= 0.27 else 0.0,
-            float(np.clip((mean_aoi - 0.85) / 0.85, 0.0, 1.0)),
-            float(np.clip((max_aoi - 1.45) / 1.35, 0.0, 1.0)),
-        )
-        # When acoustic links are already clean, preserve exact baseline USV planning
+        link_stress = self._link_stress()
+        # When acoustic links are already clean, fall back to strictly causal baseline USV planning
         # so clean-communication scenarios experience zero perturbation.
         if link_stress <= 1e-6:
-            return super().plan_usv(planner, drift, geom)
+            return super().plan_usv(planner, drift, causal_geom)
 
         ev = self.latest_evidence
         needs = self.latest_needs
@@ -832,11 +909,12 @@ class TriLoopEnv(LegacyAerialEnv):
         return self.control_ratio
 
     def _communicate(self, domain: DomainConfig) -> None:
-        if not self.spec.use_need_feedback:
+        if self.spec.name == "baseline":
             super()._communicate(domain)
             return
-        # Exact copy of PursuitEnv._communicate with causal AUV decision-need priority
-        # (+ 0.45 * auv_needs) strictly inside the existing 9000 B/s acoustic budget.
+        # Strictly causal version of PursuitEnv._communicate: priority retransmission
+        # uses only cached telemetry (per_ema, aoi, cached_auv, cached_target, and optional
+        # causal auv_needs) — NEVER ground-truth base_per or privileged auv_pos.
         c = self.cfg
         distances = np.linalg.norm(self.auv_pos - self.usv_pos, axis=1)
         acoustic = np.clip((distances / c.acoustic_range) ** 2, 0.0, 0.62)
@@ -876,29 +954,29 @@ class TriLoopEnv(LegacyAerialEnv):
             angular_pressure = np.clip(angular_pressure / max(ideal_gap(c.n_auv), 1e-6) - 0.75, 0.0, 1.5) / 1.5
             radial_pressure = np.clip(np.abs(radii - c.desired_radius) / max(2.0 * c.radial_tolerance, 1e-6), 0.0, 1.0)
             geometry_priority = 0.62 * angular_pressure + 0.38 * radial_pressure
-            need_vec = np.asarray(self.latest_needs.auv_needs, dtype=np.float64)
-            if len(need_vec) != c.n_auv:
-                need_vec = np.zeros(c.n_auv, dtype=np.float64)
+            est_dist = np.linalg.norm(self.cached_auv - self.usv_pos[None, :], axis=1)
+            est_ac_loss = np.clip((est_dist / c.acoustic_range) ** 2, 0.0, 0.62)
+            causal_per_est = np.clip(0.68 * self.per_ema + 0.32 * est_ac_loss, 0.0, 0.96)
+            need_term = np.zeros(c.n_auv, dtype=np.float64)
+            if self.spec.use_need_feedback:
+                need_vec = np.asarray(self.latest_needs.auv_needs, dtype=np.float64)
+                if len(need_vec) == c.n_auv:
+                    need_term = 0.45 * need_vec
             priority_score = (
                 0.52 * self.per_ema
                 + 0.18 * np.clip(self.aoi / 3.0, 0.0, 1.0)
-                + 0.30 * base_per
+                + 0.30 * causal_per_est
                 + max(0.0, c.mpc_geometry_priority_weight) * geometry_priority
-                + 0.45 * need_vec
+                + need_term
             )
             if self.spec.use_usv_coopt and (
                 float(np.mean(self.per_ema)) >= 0.30
                 or (float(np.max(self.per_ema)) >= 0.45 and float(np.mean(self.per_ema)) >= 0.27)
             ):
-                # Marginal-utility retransmission slot allocation: start from 1 base slot per AUV
-                # so high-need / shadowed AUVs can receive up to max_retransmissions=3 attempts
-                # inside the exact same packet_capacity budget.
                 base_slots = min(1, packet_capacity // max(c.n_auv, 1))
                 attempt_budget = np.full(c.n_auv, base_slots, dtype=np.int64)
                 remaining = max(0, packet_capacity - int(np.sum(attempt_budget)))
-                est_dist = np.linalg.norm(self.cached_auv - self.usv_pos[None, :], axis=1)
-                est_ac_loss = np.clip((est_dist / c.acoustic_range) ** 2, 0.0, 0.62)
-                p_loss_est = np.clip(0.68 * self.per_ema + 0.32 * est_ac_loss, 0.08, 0.95)
+                p_loss_est = np.clip(causal_per_est, 0.08, 0.95)
                 auv_value = 0.40 + 0.55 * priority_score
                 while remaining > 0:
                     best_i = -1
@@ -1080,7 +1158,7 @@ class TriLoopEnv(LegacyAerialEnv):
             obs["target_pos"] = self.cached_target.astype(np.float32).copy()
             obs["target_vel"] = self.cached_target_vel.astype(np.float32).copy()
 
-        return obs, reward, done, info
+        return obs, reward, done, self.causal_control_info()
 
 
 class TriLoopController(AdaptiveController):
@@ -1668,7 +1746,7 @@ def run_triloop_episode(
     env_fault = fault_profile if fault_profile in {"air_dual_cascade", "air_water_compound"} else "none"
     env = TriLoopEnv(cfg, spec=spec, aerial_config=settings, seed=seed, fault_profile=env_fault)
     obs = env.reset()
-    info = _initial_info(env)
+    info = _initial_info(env) if spec.name == "baseline" else env.causal_control_info()
     controller = TriLoopController(
         cfg=cfg,
         method="campe",
@@ -1791,9 +1869,12 @@ def run_triloop_episode(
         "post_fault_recovery_time": post_rec_time,
         "recovery_time": _recovery_time(env.score_history, scenario, cfg.dt),
         "wall_time": time.perf_counter() - wall_start,
-        "target_pos_rmse": float(np.mean(target_pos_errors)) if target_pos_errors else 0.0,
-        "current_est_rmse": float(np.mean(current_est_errors)) if current_est_errors else 0.0,
-        "pred_target_rmse_h6": float(np.mean(pred_h6_errors)) if pred_h6_errors else float("nan"),
+        "target_pos_rmse": math.sqrt(float(np.mean(np.square(target_pos_errors)))) if target_pos_errors else 0.0,
+        "current_est_rmse": math.sqrt(float(np.mean(np.square(current_est_errors)))) if current_est_errors else 0.0,
+        "pred_target_rmse_h6": math.sqrt(float(np.mean(np.square(pred_h6_errors)))) if pred_h6_errors else float("nan"),
+        "target_pos_mee": float(np.mean(target_pos_errors)) if target_pos_errors else 0.0,
+        "current_est_mee": float(np.mean(current_est_errors)) if current_est_errors else 0.0,
+        "pred_target_mee_h6": float(np.mean(pred_h6_errors)) if pred_h6_errors else float("nan"),
         "learning_active_rate": float(np.mean(learning_active_steps)) if learning_active_steps else 0.0,
         "false_update_rate": float(np.mean(unchanged_learning_steps)) if unchanged_learning_steps else float("nan"),
         "unchanged_steps": int(len(unchanged_learning_steps)),
@@ -2078,11 +2159,18 @@ def _write_triloop_report(
     oracle_succ_gap: Optional[float],
 ) -> None:
     seeds = sorted(int(s) for s in df["seed"].unique())
+    uses_reserved_test = any(0 <= s <= 29 for s in seeds)
+    seed_split_title = "正式测试种子" if uses_reserved_test else "开发种子"
+    seed_split_note = (
+        f"正式测试种子：{seeds[0]}–{seeds[-1]}（共 {len(seeds)} 个配对种子；包含保留测试种子 0–29）"
+        if uses_reserved_test
+        else f"开发种子：{seeds[0]}–{seeds[-1]}（共 {len(seeds)} 个配对种子；未使用测试种子 0–29）"
+    )
     lines: List[str] = [
-        "# 第 2 步：真实 UAV 观测与决策价值驱动三域闭环评估报告（开发种子）",
+        f"# 第 2 步：真实 UAV 观测与决策价值驱动三域闭环评估报告（{seed_split_title}）",
         "",
         f"- 场景数：{len(scenarios)}（原论文 4 结构化 + 10 OOD）",
-        f"- 开发种子：{seeds[0]}–{seeds[-1]}（共 {len(seeds)} 个配对种子；未使用测试种子 0–29）",
+        f"- {seed_split_note}",
         f"- 方法数：{len(methods)}（共 {len(df)} 回合；所有水声时隙预算合规：`{bool(df['slot_budget_ok'].all())}`）",
         "",
         "## 1. 主表（按种子配对，95% Student-t CI）",

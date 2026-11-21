@@ -322,7 +322,7 @@ class PPOTopology:
 
     @classmethod
     def load(cls, path: str | Path, device: str = "cpu", seed: int | None = None) -> "PPOTopology":
-        payload = torch.load(Path(path), map_location=device, weights_only=False)
+        payload = torch.load(Path(path), map_location=device, weights_only=True)
         if (payload.get("format_version") != 1 or payload.get("feature_version") != FEATURE_VERSION
                 or payload.get("feature_dim") != FEATURE_DIM or tuple(payload.get("edges", ())) != EDGES):
             raise ValueError("incompatible topology checkpoint")

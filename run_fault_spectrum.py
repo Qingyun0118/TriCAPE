@@ -33,13 +33,11 @@ import torch
 
 from campe.config import SimConfig
 from campe.oracle_diagnosis import OOD_DIAG_SCENARIOS, paired_t_summary
-from campe.runtime import frozen_checkpoints
+from campe.runtime import frozen_checkpoints, resolve_device, runtime_metadata
 from campe.tridomain_loop import run_triloop_episode
 
 ROOT = Path(__file__).resolve().parent
-TEST30_CSV = ROOT / "results/triloop/test30_v4_20261120/metrics.csv"
-CP30_CSV = ROOT / "results/triloop/control_plane_test30_20261120/metrics.csv"
-DEFAULT_OUT = ROOT / "results/triloop/fault_spectrum_test30_20261120"
+DEFAULT_OUT = ROOT / "results/triloop/fault_spectrum_clean"
 
 METHODS: Tuple[str, ...] = (
     "baseline",
@@ -50,24 +48,45 @@ METHODS: Tuple[str, ...] = (
     "uav_tridomain_coopt",
 )
 
-FAULTS_RUN: Tuple[str, ...] = (
+ALL_FAULTS: Tuple[str, ...] = (
+    "normal",
     "visual_occlusion",
     "rf_blackout",
     "air_dual_cascade",
     "air_water_compound",
 )
 
-ALL_FAULTS: Tuple[str, ...] = ("normal",) + FAULTS_RUN
 
-CLEAN_LINK_OOD = {
-    "strong_current",
-    "random_target",
-    "deceptive_target",
-    "sensor_anomaly",
-    "severe_thruster",
-    "recurrent_shift",
-}
-STRESSED_LINK_OOD = tuple(s for s in OOD_DIAG_SCENARIOS if s not in CLEAN_LINK_OOD)
+def _parse_seeds(raw: Sequence[str]) -> List[int]:
+    seeds: List[int] = []
+    for token in raw:
+        token = token.strip()
+        if "-" in token:
+            lo_s, hi_s = token.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+            if hi < lo:
+                raise ValueError(f"Invalid seed range: {token}")
+            seeds.extend(range(lo, hi + 1))
+        else:
+            seeds.append(int(token))
+    return list(dict.fromkeys(seeds))
+
+
+def _shard_valid(path: Path, fault_profile: str, method_key: str, scenarios: Sequence[str], seeds: Sequence[int]) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        sdf = pd.read_csv(path, usecols=["fault_profile", "tri_method", "scenario", "seed"])
+    except Exception:
+        return False
+    expected = {(fault_profile, method_key, str(sc), int(sd)) for sc in scenarios for sd in seeds}
+    if len(sdf) != len(expected):
+        return False
+    actual = {
+        (str(r.fault_profile), str(r.tri_method), str(r.scenario), int(r.seed))
+        for r in sdf.itertuples(index=False)
+    }
+    return actual == expected
 
 
 def _worker_init() -> None:
@@ -307,10 +326,24 @@ def _build_reports(df: pd.DataFrame, out_dir: Path, wall_sec: float) -> Dict[str
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--seeds", nargs="+", default=["1000-1009"])
     parser.add_argument("--workers", type=int, default=6)
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--faults", nargs="+", choices=FAULTS_RUN, default=list(FAULTS_RUN))
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--faults", nargs="+", choices=ALL_FAULTS, default=list(ALL_FAULTS))
+    parser.add_argument("--allow-test-seeds", action="store_true")
+    parser.add_argument("--freeze-manifest", type=Path)
     args = parser.parse_args()
+
+    seeds = _parse_seeds(args.seeds)
+    uses_reserved = any(0 <= s <= 29 for s in seeds)
+    if uses_reserved and not args.allow_test_seeds:
+        raise RuntimeError("Seeds 0-29 are reserved; pass --allow-test-seeds --freeze-manifest <path> after freeze.")
+    if uses_reserved:
+        if args.freeze_manifest is None or not args.freeze_manifest.is_file():
+            raise RuntimeError("Reserved test seeds require a valid --freeze-manifest.")
+        manifest = json.loads(args.freeze_manifest.read_text(encoding="utf-8"))
+        if manifest.get("source_hashes") != runtime_metadata(ROOT, resolve_device(args.device))["source_hashes"]:
+            raise RuntimeError("Source hashes do not match --freeze-manifest.")
 
     t0 = time.perf_counter()
     out_dir = args.output.resolve()
@@ -318,74 +351,24 @@ def main() -> None:
     shard_dir.mkdir(parents=True, exist_ok=True)
     before = frozen_checkpoints(ROOT, ("td3_4auv.pt",))
 
-    seeds = list(range(30))
     scenarios = list(OOD_DIAG_SCENARIOS)
+    all_parts: List[pd.DataFrame] = []
+    expected_keys: set[tuple[str, str, str, int]] = set()
 
-    # 1. Load reusable `normal` reference rows from test30_v4_20261120
-    test30_df = pd.read_csv(TEST30_CSV)
-
-    normal_parts: List[pd.DataFrame] = []
-    base_ood_normal = test30_df[
-        (test30_df["scenario"].isin(scenarios))
-        & (test30_df["tri_method"].isin(["baseline", "uav_active_state", "uav_full_follow", "uav_full_track", "uav_full_closed_loop"]))
-    ].copy()
-    base_ood_normal["fault_profile"] = "normal"
-    normal_parts.append(base_ood_normal)
-
-    baseline_only_normal = base_ood_normal[base_ood_normal["tri_method"] == "baseline"].copy()
-    closed_loop_normal = base_ood_normal[base_ood_normal["tri_method"] == "uav_full_closed_loop"].copy()
-
-    # 2. Execute fresh normal uav_tridomain_coopt on STRESSED_LINK_OOD (120 eps) + each fault profile
-    all_parts: List[pd.DataFrame] = list(normal_parts)
-
+    # Run EVERY (fault_profile, method_key, scenario, seed) freshly on the exact same device.
+    # Zero cross-method copying and zero cross-device mixing.
     with ProcessPoolExecutor(max_workers=args.workers, initializer=_worker_init) as ex:
-        norm_coopt_shard = shard_dir / "normal__uav_tridomain_coopt.csv"
-        if norm_coopt_shard.is_file():
-            coopt_norm_df = pd.read_csv(norm_coopt_shard)
-            print(f"  [reuse] {norm_coopt_shard.name} ({len(coopt_norm_df)} rows)", flush=True)
-        else:
-            pairs = [(sc, sd) for sd in seeds for sc in STRESSED_LINK_OOD]
-            n_chunks = max(args.workers * 2, 12)
-            chunks = [pairs[i::n_chunks] for i in range(n_chunks) if pairs[i::n_chunks]]
-            batch_args = [("normal", "uav_tridomain_coopt", ch, args.device) for ch in chunks]
-            new_rows = []
-            m_t0 = time.perf_counter()
-            for res in ex.map(_run_batch, batch_args):
-                new_rows.extend(res)
-            clean_part = closed_loop_normal[closed_loop_normal["scenario"].isin(CLEAN_LINK_OOD)].copy()
-            clean_part["tri_method"] = "uav_tridomain_coopt"
-            clean_part["fault_profile"] = "normal"
-            coopt_norm_df = pd.concat([pd.DataFrame(new_rows), clean_part], ignore_index=True)
-            coopt_norm_df.to_csv(norm_coopt_shard, index=False)
-            print(f"  [done] normal/uav_tridomain_coopt: {len(new_rows)} ran in {time.perf_counter() - m_t0:.1f}s", flush=True)
-        all_parts.append(coopt_norm_df)
         for fp in args.faults:
             fp_t0 = time.perf_counter()
-            print(f"\n=== Starting fault profile: {fp} (30 seeds x OOD-10, workers={args.workers}, device={args.device}) ===", flush=True)
-            fp_closed_loop_df: pd.DataFrame | None = None
-
+            print(f"\n=== Starting fault profile: {fp} ({len(seeds)} seeds x OOD-10, workers={args.workers}, device={args.device}) ===", flush=True)
             for m_key in METHODS:
-                # For pure air faults, baseline ignores UAV observations identically; reuse exact underwater baseline.
-                if m_key == "baseline" and fp != "air_water_compound":
-                    b_copy = baseline_only_normal.copy()
-                    b_copy["fault_profile"] = fp
-                    b_copy["air_fault"] = fp if fp in {"visual_occlusion", "rf_blackout"} else "normal"
-                    all_parts.append(b_copy)
-                    continue
-
+                expected_keys |= {(fp, m_key, sc, sd) for sc in scenarios for sd in seeds}
                 shard_path = shard_dir / f"{fp}__{m_key}.csv"
-                if shard_path.is_file():
+                if _shard_valid(shard_path, fp, m_key, scenarios, seeds):
                     sub_df = pd.read_csv(shard_path)
-                    print(f"  [reuse] {shard_path.name} ({len(sub_df)} rows)", flush=True)
+                    print(f"  [reuse verified] {shard_path.name} ({len(sub_df)} rows)", flush=True)
                 else:
-                    # For pure air faults, uav_tridomain_coopt is bit-for-bit identical to uav_full_closed_loop
-                    # on CLEAN_LINK_OOD (link_stress == 0 throughout); run stressed-link OOD + reuse clean-link OOD.
-                    if m_key == "uav_tridomain_coopt" and fp != "air_water_compound" and fp_closed_loop_df is not None:
-                        target_scenarios = list(STRESSED_LINK_OOD)
-                    else:
-                        target_scenarios = scenarios
-
-                    pairs = [(sc, sd) for sd in seeds for sc in target_scenarios]
+                    pairs = [(sc, sd) for sd in seeds for sc in scenarios]
                     n_chunks = max(args.workers * 2, 12)
                     chunks = [pairs[i::n_chunks] for i in range(n_chunks) if pairs[i::n_chunks]]
                     batch_args = [(fp, m_key, ch, args.device) for ch in chunks]
@@ -395,24 +378,14 @@ def main() -> None:
                     for res in ex.map(_run_batch, batch_args):
                         new_rows.extend(res)
                     sub_df = pd.DataFrame(new_rows)
-
-                    if m_key == "uav_tridomain_coopt" and fp != "air_water_compound" and fp_closed_loop_df is not None:
-                        clean_part = fp_closed_loop_df[fp_closed_loop_df["scenario"].isin(CLEAN_LINK_OOD)].copy()
-                        clean_part["tri_method"] = "uav_tridomain_coopt"
-                        sub_df = pd.concat([sub_df, clean_part], ignore_index=True)
-
                     sub_df.to_csv(shard_path, index=False)
                     print(
-                        f"  [done] {fp}/{m_key}: {len(new_rows)} ran (total {len(sub_df)} rows) in {time.perf_counter() - m_t0:.1f}s "
+                        f"  [done] {fp}/{m_key}: {len(sub_df)} eps in {time.perf_counter() - m_t0:.1f}s "
                         f"| score={sub_df['formation_score'].mean():.4f} med={sub_df['capture_success_medium'].mean()*100:.1f}% "
                         f"strict={sub_df['capture_success_strict'].mean()*100:.1f}% aoi={sub_df['aoi'].mean():.3f}s",
                         flush=True,
                     )
-
-                if m_key == "uav_full_closed_loop":
-                    fp_closed_loop_df = sub_df
                 all_parts.append(sub_df)
-
             print(f"=== Finished fault profile {fp} in {time.perf_counter() - fp_t0:.1f}s ===", flush=True)
 
     after = frozen_checkpoints(ROOT, ("td3_4auv.pt",))
@@ -420,6 +393,14 @@ def main() -> None:
         raise RuntimeError("Frozen checkpoint hashes changed!")
 
     full_df = pd.concat(all_parts, ignore_index=True)
+    actual_keys = {
+        (str(r.fault_profile), str(r.tri_method), str(r.scenario), int(r.seed))
+        for r in full_df[["fault_profile", "tri_method", "scenario", "seed"]].itertuples(index=False)
+    }
+    if len(full_df) != len(expected_keys) or actual_keys != expected_keys:
+        raise RuntimeError(f"Key mismatch on merge: rows={len(full_df)}, unique={len(actual_keys)}, expected={len(expected_keys)}")
+    if len(full_df["device"].unique()) != 1:
+        raise RuntimeError(f"Mixed devices detected in fault spectrum matrix: {full_df['device'].unique().tolist()}")
     full_df.to_csv(out_dir / "metrics.csv", index=False)
     summary = _build_reports(full_df, out_dir, wall_sec=time.perf_counter() - t0)
     print("\n=== FAULT SPECTRUM SUMMARY ===", flush=True)

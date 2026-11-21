@@ -318,7 +318,7 @@ class TriDomainTopologyEnv(TopologyEnv):
         self.uav_pos_known = np.zeros(3, dtype=np.float64)
         self._last_planned_waypoint: Optional[np.ndarray] = None
         self._last_fused_aerial_time = -1.0
-        self._step_acoustic_targets: List[np.ndarray] = []
+        self._step_acoustic_targets: List[Tuple[float, np.ndarray]] = []
         base_uav_mode = "follow" if spec.uav_mode == "follow" else "active"
         super().__init__(
             cfg=cfg,
@@ -373,9 +373,14 @@ class TriDomainTopologyEnv(TopologyEnv):
         return state
 
     def _consume(self, delivery):
-        super()._consume(delivery)
         if self.topo_spec.use_triloop and delivery["kind"] == "uplink":
-            self._step_acoustic_targets.append(np.asarray(delivery["payload"]["target"], dtype=np.float64))
+            i = int(delivery["source"]) - 1
+            sampled = float(delivery["sampled_at"])
+            if sampled > self._source_received[i]:
+                self._step_acoustic_targets.append(
+                    (sampled, np.asarray(delivery["payload"]["target"], dtype=np.float64))
+                )
+        super()._consume(delivery)
 
     def _prepare(self, command, domain, learning_active):
         if not self.topo_spec.use_triloop:
@@ -489,18 +494,23 @@ class TriDomainTopologyEnv(TopologyEnv):
         if aerial_obs is not None and float(aerial_obs["time"]) > self._last_fused_aerial_time + 1e-9:
             aerial_is_new = True
             self._last_fused_aerial_time = float(aerial_obs["time"])
-            if "uav_pos" in aerial_obs:
-                self.uav_pos_known = np.asarray(aerial_obs["uav_pos"], dtype=np.float64).copy()
+            if "sensor_pos" in aerial_obs:
+                self.uav_pos_known = np.asarray(aerial_obs["sensor_pos"], dtype=np.float64).copy()
 
-        acoustic_z = (
-            np.mean(self._step_acoustic_targets, axis=0) if self._step_acoustic_targets else None
-        )
-        n_obs = max(1, len(self._step_acoustic_targets))
-        acoustic_sigma = 0.25 / math.sqrt(n_obs)
+        # Group fresh arrived acoustic target samples by their true sampled_at epoch
+        # so multi-hop delay triggers exact causal OOSM replay rather than bias drift.
+        grouped_ac: Dict[float, List[np.ndarray]] = {}
+        for t_s, z_val in self._step_acoustic_targets:
+            t_key = round(float(t_s), 6)
+            grouped_ac.setdefault(t_key, []).append(z_val)
+        acoustic_measurements = [
+            (t_key, np.mean(vals, axis=0), 0.25 / math.sqrt(len(vals)))
+            for t_key, vals in sorted(grouped_ac.items())
+        ]
         self.latest_evidence = self.fusion.step(
             end,
-            acoustic_z=acoustic_z,
-            acoustic_sigma=acoustic_sigma,
+            acoustic_z=None,
+            acoustic_sigma=0.25,
             aerial_obs=aerial_obs,
             aerial_is_new=aerial_is_new,
             cached_auv=self.cached_auv,
@@ -508,6 +518,7 @@ class TriDomainTopologyEnv(TopologyEnv):
             auv_residual_est=self.latest_auv_residual,
             auv_effectiveness_est=self.latest_auv_effectiveness,
             sensor_disagreement=self.latest_sensor_disagreement,
+            acoustic_measurements=acoustic_measurements if acoustic_measurements else None,
         )
         # Expose causal multi-channel target state to CAMPE & telemetry.
         self.cached_target = self.latest_evidence.target_pos.copy()
@@ -538,10 +549,9 @@ class TriDomainTopologyEnv(TopologyEnv):
         pos_sigma = math.sqrt(max(float(np.trace(ev.target_cov)), 0.0))
         uav_vis = float(np.clip(vis_fresh * np.clip(1.0 - max(0.0, pos_sigma - 1.0) / 3.5, 0.0, 1.0), 0.0, 1.0))
 
-        # Respect standard USV replanning cadence so movement budget lasts through fault window.
+        # Strictly match PursuitEnv.plan_usv cadence: advance USV only on replanning steps.
         self.usv_period = self.cfg.usv_update_period
         if self.step_id - self.last_usv_plan < self.usv_period:
-            self._advance_usv(self.usv_waypoint, budget_paced=False, urgency=stress)
             return self.control_ratio
         self.last_usv_plan = self.step_id
 
@@ -568,7 +578,11 @@ class TriDomainTopologyEnv(TopologyEnv):
             desired = uav_xy + rf_vec * (rf_cap / rf_dist)
 
         self.usv_waypoint = np.clip(desired, 0.0, self.cfg.arena_size)
-        self._advance_usv(self.usv_waypoint, budget_paced=False, urgency=stress)
+        self._advance_usv(
+            self.usv_waypoint,
+            budget_paced=(planner == "full_mpc" and self.cfg.mpc_budget_pacing),
+            urgency=stress,
+        )
         return self.control_ratio
 
 

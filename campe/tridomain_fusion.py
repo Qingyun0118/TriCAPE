@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -109,7 +109,9 @@ class TargetIntentEstimator:
         self.current_time = 0.0
         self.smoothed_vel = np.asarray(initial_vel, dtype=np.float64).copy()
 
-        # Replay buffer of (time_s, state_x, cov_P) for causal delayed RF updates.
+        # Replay buffer of post-update (time_s, state_x, cov_P) snapshots for causal delayed updates.
+        self._init_x = self.x.copy()
+        self._init_P = self.P.copy()
         self._state_history: List[Tuple[float, np.ndarray, np.ndarray]] = [
             (0.0, self.x.copy(), self.P.copy())
         ]
@@ -248,36 +250,71 @@ class TargetIntentEstimator:
         return shrink * self._bias_raw
 
     def _replay_from(self, rewind_time: float, now: float, accel_var: float) -> None:
-        anchor_idx = 0
+        # Anchor strictly BEFORE rewind_time so measurements at rewind_time are never double-fused.
+        anchor_idx: Optional[int] = None
         for idx, (ts, _, _) in enumerate(self._state_history):
-            if ts <= rewind_time + 1e-9:
+            if ts < rewind_time - 1e-9:
                 anchor_idx = idx
             else:
                 break
-        t_cur, x_cur, P_cur = self._state_history[anchor_idx]
-        x_cur = x_cur.copy()
-        P_cur = P_cur.copy()
 
-        relevant = [m for m in self._meas_history if m[0] > t_cur - 1e-9 and m[0] <= now + 1e-9]
+        if anchor_idx is not None:
+            t_cur, x_anc, P_anc = self._state_history[anchor_idx]
+            x_cur = x_anc.copy()
+            P_cur = P_anc.copy()
+            kept_history = list(self._state_history[:anchor_idx + 1])
+            prior_epochs = [ts for ts, _, _ in self._state_history[anchor_idx + 1:] if ts < now - 1e-9]
+            relevant = [m for m in self._meas_history if m[0] > t_cur + 1e-9 and m[0] <= now + 1e-9]
+        else:
+            # Rewinding to or before the earliest retained snapshot.
+            first_ts = self._state_history[0][0]
+            if first_ts <= 1e-9:
+                t_cur = 0.0
+                x_cur = self._init_x.copy()
+                P_cur = self._init_P.copy()
+                kept_history = []
+                prior_epochs = [ts for ts, _, _ in self._state_history if ts > 1e-9 and ts < now - 1e-9]
+                relevant = [m for m in self._meas_history if m[0] >= -1e-9 and m[0] <= now + 1e-9]
+            else:
+                # Measurement predates retained replay window; anchor at earliest snapshot and only replay strictly after it.
+                t_cur, x_anc, P_anc = self._state_history[0]
+                x_cur = x_anc.copy()
+                P_cur = P_anc.copy()
+                kept_history = [self._state_history[0]]
+                prior_epochs = [ts for ts, _, _ in self._state_history[1:] if ts < now - 1e-9]
+                relevant = [m for m in self._meas_history if m[0] > t_cur + 1e-9 and m[0] <= now + 1e-9]
+
         relevant.sort(key=lambda item: (item[0], 0 if item[1] == "uav" else 1))
         eff_bias = self.acoustic_bias
 
-        for m_time, source, z, R in relevant:
-            if m_time > t_cur + 1e-9:
-                x_cur, P_cur = self._predict_kf(x_cur, P_cur, m_time - t_cur, accel_var)
-                t_cur = m_time
-            if source == "uav":
-                x_cur, P_cur, _, _ = self._update_kf(x_cur, P_cur, z, R, gate=30.0)
-            else:
-                z_corr = z - eff_bias
-                scale = 1.0 / max(self.acoustic_health, 0.25) ** 2
-                recent_uav = (now - self.last_uav_detect_time) <= 2.5
-                bias_active = float(np.linalg.norm(eff_bias)) > 0.5
-                gate = 11.0 if (recent_uav and bias_active) else 35.0
-                x_cur, P_cur, _, _ = self._update_kf(x_cur, P_cur, z_corr, R * scale, gate=gate)
+        # Collect distinct epoch timestamps to rebuild _state_history accurately during replay.
+        epoch_targets = sorted(set(prior_epochs + [now]))
+        rebuilt: List[Tuple[float, np.ndarray, np.ndarray]] = list(kept_history)
+        meas_ptr = 0
+        n_meas = len(relevant)
 
-        if now > t_cur + 1e-9:
-            x_cur, P_cur = self._predict_kf(x_cur, P_cur, now - t_cur, accel_var)
+        for ep_t in epoch_targets:
+            while meas_ptr < n_meas and relevant[meas_ptr][0] <= ep_t + 1e-9:
+                m_time, source, z, R = relevant[meas_ptr]
+                meas_ptr += 1
+                if m_time > t_cur + 1e-9:
+                    x_cur, P_cur = self._predict_kf(x_cur, P_cur, m_time - t_cur, accel_var)
+                    t_cur = m_time
+                if source == "uav":
+                    x_cur, P_cur, _, _ = self._update_kf(x_cur, P_cur, z, R, gate=30.0)
+                else:
+                    z_corr = z - eff_bias
+                    scale = 1.0 / max(self.acoustic_health, 0.25) ** 2
+                    recent_uav = (now - self.last_uav_detect_time) <= 2.5
+                    bias_active = float(np.linalg.norm(eff_bias)) > 0.5
+                    gate = 11.0 if (recent_uav and bias_active) else 35.0
+                    x_cur, P_cur, _, _ = self._update_kf(x_cur, P_cur, z_corr, R * scale, gate=gate)
+            if ep_t > t_cur + 1e-9:
+                x_cur, P_cur = self._predict_kf(x_cur, P_cur, ep_t - t_cur, accel_var)
+                t_cur = ep_t
+            rebuilt.append((ep_t, x_cur.copy(), P_cur.copy()))
+
+        self._state_history = rebuilt
         self.x = x_cur
         self.P = P_cur
         self.current_time = now
@@ -331,9 +368,11 @@ class TargetIntentEstimator:
         cached_auv: np.ndarray,
         cached_auv_vel: np.ndarray,
         sensor_disagreement: float,
+        acoustic_measurements: Optional[Sequence[Tuple[float, np.ndarray, float]]] = None,
     ) -> None:
         self._last_auv_pos = cached_auv.copy()
         accel_var = float(np.clip(0.50 + 1.15 * self.intent_innovation_ema + 0.65 * self.turn_rate_ema, 0.40, 2.6))
+        window_floor = self._state_history[0][0] if self._state_history else 0.0
 
         uav_detected_now = False
         rewind_to: Optional[float] = None
@@ -342,54 +381,77 @@ class TargetIntentEstimator:
             self.last_uav_obs_time = float(aerial_obs["time"])
             if aerial_obs.get("target") is not None:
                 obs_t = float(aerial_obs["time"])
-                z_uav = np.asarray(aerial_obs["target"], dtype=np.float64)
-                R_uav = np.asarray(aerial_obs["target_cov"], dtype=np.float64)
-                R_uav = np.maximum(R_uav, np.eye(2) * 0.08)
-                self._meas_history.append((obs_t, "uav", z_uav, R_uav))
-                self.last_uav_detect_time = obs_t
-                self.last_uav_target_z = z_uav.copy()
-                self.last_uav_target_time = obs_t
-                uav_detected_now = True
-                rewind_to = obs_t if rewind_to is None else min(rewind_to, obs_t)
+                if obs_t >= window_floor - 1e-9 or window_floor <= 1e-9:
+                    z_uav = np.asarray(aerial_obs["target"], dtype=np.float64)
+                    R_uav = np.asarray(aerial_obs["target_cov"], dtype=np.float64)
+                    R_uav = np.maximum(R_uav, np.eye(2) * 0.08)
+                    self._meas_history.append((obs_t, "uav", z_uav, R_uav))
+                    self.last_uav_detect_time = obs_t
+                    self.last_uav_target_z = z_uav.copy()
+                    self.last_uav_target_time = obs_t
+                    uav_detected_now = True
+                    rewind_to = obs_t if rewind_to is None else min(rewind_to, obs_t)
 
-        if acoustic_z is not None:
-            z_ac = np.asarray(acoustic_z, dtype=np.float64)
-            # Only update raw acoustic bias when UAV visual reference is very fresh (<= 0.6s lag).
-            if self.last_uav_target_z is not None and (now - self.last_uav_target_time) <= 0.60:
-                dt_proj = max(0.0, now - self.last_uav_target_time)
-                uav_ref = self.last_uav_target_z + dt_proj * self.smoothed_vel
-                discrepancy = _clip_vec(z_ac - uav_ref, 6.0)
-                self._bias_samples += 1
-                alpha_b = 0.08 if self._bias_samples > 6 else 0.16
-                self._bias_raw = (1.0 - alpha_b) * self._bias_raw + alpha_b * discrepancy
-            elif sensor_disagreement < 0.08 and (now - self.last_uav_detect_time) > 4.0:
-                self._bias_raw *= 0.96
+        ac_list: List[Tuple[float, np.ndarray, float]] = []
+        if acoustic_measurements is not None:
+            for obs_t, z_raw, sig in acoustic_measurements:
+                ac_list.append((float(obs_t), np.asarray(z_raw, dtype=np.float64), float(sig)))
+        elif acoustic_z is not None:
+            ac_list.append((float(now), np.asarray(acoustic_z, dtype=np.float64), float(acoustic_sigma)))
 
-            self.acoustic_bias = self._effective_acoustic_bias()
-            bias_norm = float(np.linalg.norm(self.acoustic_bias))
+        has_acoustic = len(ac_list) > 0
+        if has_acoustic:
+            ac_list.sort(key=lambda item: item[0])
+            for ac_t, z_ac, sig_ac in ac_list:
+                if ac_t < window_floor - 1e-9 and window_floor > 1e-9:
+                    continue
+                # Only update raw acoustic bias when UAV visual reference is temporally close to the acoustic sample time.
+                if self.last_uav_target_z is not None and abs(ac_t - self.last_uav_target_time) <= 0.60:
+                    dt_proj = ac_t - self.last_uav_target_time
+                    uav_ref = self.last_uav_target_z + dt_proj * self.smoothed_vel
+                    discrepancy = _clip_vec(z_ac - uav_ref, 6.0)
+                    self._bias_samples += 1
+                    alpha_b = 0.08 if self._bias_samples > 6 else 0.16
+                    self._bias_raw = (1.0 - alpha_b) * self._bias_raw + alpha_b * discrepancy
+                elif sensor_disagreement < 0.08 and (now - self.last_uav_detect_time) > 4.0:
+                    self._bias_raw *= 0.96
 
-            x_pred, P_pred = self._predict_kf(self.x, self.P, max(0.0, now - self.current_time), accel_var)
-            R_ac = np.eye(2, dtype=np.float64) * max(acoustic_sigma ** 2, 0.14)
-            # Only inflate acoustic variance when persistent bias or sensor fault is genuinely detected.
-            R_ac = R_ac * (1.0 + 0.85 * bias_norm ** 2 + 2.5 * max(0.0, sensor_disagreement - 0.12) ** 2)
-            nu_ac = (z_ac - self.acoustic_bias) - x_pred[0:2]
-            S_ac = P_pred[0:2, 0:2] + R_ac + np.eye(2) * 1e-6
-            nis_ac = float(nu_ac @ np.linalg.inv(S_ac) @ nu_ac)
-            in_gate = nis_ac < 11.0
-            floor_h = 0.15 if (bias_norm > 0.8 or sensor_disagreement > 0.25) else 0.55
-            self.acoustic_health = float(np.clip(0.90 * self.acoustic_health + 0.10 * float(in_gate), floor_h, 0.98))
-            self._meas_history.append((now, "acoustic", z_ac, R_ac))
-            rewind_to = now if rewind_to is None else min(rewind_to, now)
+                self.acoustic_bias = self._effective_acoustic_bias()
+                bias_norm = float(np.linalg.norm(self.acoustic_bias))
+
+                # Evaluate NIS against predicted state at ac_t (or current state if ac_t <= current_time).
+                if ac_t >= self.current_time - 1e-9:
+                    x_pred, P_pred = self._predict_kf(self.x, self.P, max(0.0, ac_t - self.current_time), accel_var)
+                else:
+                    # Interpolate/predict from nearest prior snapshot for delayed multi-hop sonar.
+                    anc_t, anc_x, anc_P = self._state_history[0]
+                    for ts, sx, sP in self._state_history:
+                        if ts <= ac_t + 1e-9:
+                            anc_t, anc_x, anc_P = ts, sx, sP
+                        else:
+                            break
+                    x_pred, P_pred = self._predict_kf(anc_x, anc_P, max(0.0, ac_t - anc_t), accel_var)
+
+                R_ac = np.eye(2, dtype=np.float64) * max(sig_ac ** 2, 0.14)
+                R_ac = R_ac * (1.0 + 0.85 * bias_norm ** 2 + 2.5 * max(0.0, sensor_disagreement - 0.12) ** 2)
+                nu_ac = (z_ac - self.acoustic_bias) - x_pred[0:2]
+                S_ac = P_pred[0:2, 0:2] + R_ac + np.eye(2) * 1e-6
+                nis_ac = float(nu_ac @ np.linalg.inv(S_ac) @ nu_ac)
+                in_gate = nis_ac < 11.0
+                floor_h = 0.15 if (bias_norm > 0.8 or sensor_disagreement > 0.25) else 0.55
+                self.acoustic_health = float(np.clip(0.90 * self.acoustic_health + 0.10 * float(in_gate), floor_h, 0.98))
+                self._meas_history.append((ac_t, "acoustic", z_ac, R_ac))
+                rewind_to = ac_t if rewind_to is None else min(rewind_to, ac_t)
         else:
             self.acoustic_bias = self._effective_acoustic_bias()
 
-        if rewind_to is not None and rewind_to < now - 1e-9:
+        if rewind_to is not None and (rewind_to < now - 1e-9 or uav_detected_now or len(ac_list) > 1):
             self._replay_from(rewind_to, now, accel_var)
         else:
             if now > self.current_time + 1e-9:
                 self.x, self.P = self._predict_kf(self.x, self.P, now - self.current_time, accel_var)
                 self.current_time = now
-            if acoustic_z is not None:
+            if has_acoustic and rewind_to is not None:
                 _, _, z_ac, R_ac = self._meas_history[-1]
                 z_corr = z_ac - self.acoustic_bias
                 scale = 1.0 / max(self.acoustic_health, 0.25) ** 2
@@ -397,11 +459,15 @@ class TargetIntentEstimator:
                 bias_active = float(np.linalg.norm(self.acoustic_bias)) > 0.5
                 gate = 11.0 if (recent_uav and bias_active) else 35.0
                 self.x, self.P, _, _ = self._update_kf(self.x, self.P, z_corr, R_ac * scale, gate=gate)
+            if not self._state_history or abs(self._state_history[-1][0] - now) > 1e-9:
+                self._state_history.append((now, self.x.copy(), self.P.copy()))
+            else:
+                self._state_history[-1] = (now, self.x.copy(), self.P.copy())
 
         cutoff = now - 5.0
-        self._state_history.append((now, self.x.copy(), self.P.copy()))
         self._state_history = [item for item in self._state_history if item[0] >= cutoff - 1e-9] or [(now, self.x.copy(), self.P.copy())]
-        self._meas_history = [item for item in self._meas_history if item[0] >= cutoff - 1e-9]
+        keep_meas_floor = self._state_history[0][0]
+        self._meas_history = [item for item in self._meas_history if item[0] >= keep_meas_floor - 1e-9]
 
         # Smooth output velocity gently to keep make_features/kinematic_novelty low-noise.
         vel_alpha = 0.65 if uav_detected_now else 0.45
@@ -414,7 +480,7 @@ class TargetIntentEstimator:
         self._vel_prev = vel.copy()
 
         # Fit RLS using 1.0 s position-displacement velocity (less CV lag, lower camera noise).
-        fresh_meas = uav_detected_now or (acoustic_z is not None and self.acoustic_health > 0.45)
+        fresh_meas = uav_detected_now or (has_acoustic and self.acoustic_health > 0.45)
         if fresh_meas:
             self._pos_ring.append((now, self.x[0:2].copy(), vel.copy(), cached_auv.copy()))
             self._pos_ring = [item for item in self._pos_ring if now - item[0] <= 2.5]
@@ -630,6 +696,7 @@ class CrossDomainFusionHub:
         auv_residual_est: np.ndarray,
         auv_effectiveness_est: float,
         sensor_disagreement: float,
+        acoustic_measurements: Optional[Sequence[Tuple[float, np.ndarray, float]]] = None,
     ) -> CausalEvidence:
         self.target.step(
             now,
@@ -640,6 +707,7 @@ class CrossDomainFusionHub:
             cached_auv=cached_auv,
             cached_auv_vel=cached_auv_vel,
             sensor_disagreement=sensor_disagreement,
+            acoustic_measurements=acoustic_measurements,
         )
         auv_centroid = np.mean(cached_auv, axis=0)
         self.current.step(
