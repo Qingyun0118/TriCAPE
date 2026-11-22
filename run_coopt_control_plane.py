@@ -1,26 +1,31 @@
 """Formal evaluation of Tri-Domain Communication-Mobility-Perception Co-Optimization (Experiment 6).
 
-Runs EVERY (label, scenario, seed) freshly on a uniform device — zero cross-method
-or cross-device row copying — across all 5 control-plane stress scenarios and optionally
-all OOD-10 scenarios.
+Runs EVERY (label, scenario, seed) freshly on a uniform device using spawn workers
+with verified shard metadata and strict freeze-manifest enforcement.
 """
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Sequence, Tuple
 
-import numpy as np
 import pandas as pd
 import torch
 
 from campe.config import SimConfig
+from campe.experiment_guard import (
+    build_shard_metadata,
+    shard_metadata_matches,
+    verify_freeze_manifest,
+    write_shard_metadata,
+)
 from campe.oracle_diagnosis import OOD_DIAG_SCENARIOS, paired_t_summary
-from campe.runtime import frozen_checkpoints, resolve_device, runtime_metadata
+from campe.runtime import frozen_checkpoints, resolve_device
 from campe.tridomain_loop import run_triloop_episode
 
 ROOT = Path(__file__).resolve().parent
@@ -38,6 +43,7 @@ CP_CONFIGS: Tuple[Tuple[str, str, str], ...] = (
     ("baseline_fixed", "baseline", "fixed"),
     ("baseline_fim", "baseline", "fim_mobility"),
     ("baseline_mpc", "baseline", "full_mpc"),
+    ("baseline_causal", "baseline_causal", "full_mpc"),
     ("uav_active_state", "uav_active_state", "full_mpc"),
     ("uav_full_follow", "uav_full_follow", "full_mpc"),
     ("uav_full_track", "uav_full_track", "full_mpc"),
@@ -47,6 +53,7 @@ CP_CONFIGS: Tuple[Tuple[str, str, str], ...] = (
 CP_LABELS: Tuple[str, ...] = tuple(item[0] for item in CP_CONFIGS)
 OOD_LABELS: Tuple[str, ...] = (
     "baseline_mpc",
+    "baseline_causal",
     "uav_active_state",
     "uav_full_follow",
     "uav_full_track",
@@ -70,16 +77,18 @@ def _parse_seeds(raw: Sequence[str]) -> List[int]:
     return list(dict.fromkeys(seeds))
 
 
-def _worker_init() -> None:
+def _worker_init(precision: str) -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     torch.set_num_threads(1)
+    torch.set_float32_matmul_precision(precision)
 
 
-def _run_job_batch(args_tuple: Tuple[List[Tuple[str, str, str, str, int]], str]) -> List[Dict[str, Any]]:
-    jobs, device = args_tuple
-    cfg = SimConfig()
+def _run_job_batch(args_tuple: Tuple[List[Tuple[str, str, str, str, int]], str, int | None]) -> List[Dict[str, Any]]:
+    jobs, device_name, max_steps = args_tuple
+    device = resolve_device(device_name)
+    cfg = SimConfig() if max_steps is None else SimConfig(max_steps=max_steps)
     out: List[Dict[str, Any]] = []
     for label, method_key, planner, sc, seed in jobs:
         r = run_triloop_episode(
@@ -89,23 +98,25 @@ def _run_job_batch(args_tuple: Tuple[List[Tuple[str, str, str, str, int]], str])
             scenario=sc,
             seed=seed,
             planner=planner,
-            device=device,
+            device=str(device),
         )
         r["label"] = label
         out.append(r)
     return out
 
 
-def _shard_valid(path: Path, expected_keys: set[tuple[str, str, int]]) -> bool:
-    if not path.is_file():
+def _shard_valid(path: Path, expected_keys: set[tuple[str, str, int]], expected_meta: Dict[str, Any]) -> bool:
+    if not path.is_file() or not shard_metadata_matches(path, expected_meta):
         return False
     try:
-        df = pd.read_csv(path, usecols=["label", "scenario", "seed"])
+        df = pd.read_csv(path, usecols=["label", "scenario", "seed", "device"])
     except Exception:
+        return False
+    if set(df["device"].astype(str).unique()) != {str(expected_meta["device"])}:
         return False
     if len(df) != len(expected_keys):
         return False
-    actual = {(str(r.label), str(r.scenario), int(r.seed)) for r in df.itertuples(index=False)}
+    actual = {(str(r.label), str(r.scenario), int(r.seed)) for r in df[["label", "scenario", "seed"]].itertuples(index=False)}
     return actual == expected_keys
 
 
@@ -114,6 +125,8 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--seeds", nargs="+", default=["1000-1009"])
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--precision", choices=("high", "highest"), default="high")
+    parser.add_argument("--max-steps", type=int)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--include-ood10", action="store_true", help="Also evaluate all OOD-10 scenarios freshly")
     parser.add_argument("--allow-test-seeds", action="store_true")
@@ -121,28 +134,44 @@ def main() -> None:
     args = parser.parse_args()
 
     seeds = _parse_seeds(args.seeds)
+    if any(s < 0 for s in seeds):
+        parser.error("seeds must be nonnegative")
+    if args.max_steps is not None and args.max_steps < 1:
+        parser.error("max-steps must be positive")
+    cfg = SimConfig() if args.max_steps is None else SimConfig(max_steps=args.max_steps)
     uses_reserved = any(0 <= s <= 29 for s in seeds)
     if uses_reserved and not args.allow_test_seeds:
         raise RuntimeError("Seeds 0-29 are reserved; pass --allow-test-seeds --freeze-manifest <path> after freeze.")
     if uses_reserved:
-        if args.freeze_manifest is None or not args.freeze_manifest.is_file():
+        if args.freeze_manifest is None:
             raise RuntimeError("Reserved test seeds require a valid --freeze-manifest.")
-        manifest = json.loads(args.freeze_manifest.read_text(encoding="utf-8"))
-        if manifest.get("source_hashes") != runtime_metadata(ROOT, resolve_device(args.device))["source_hashes"]:
-            raise RuntimeError("Source hashes do not match --freeze-manifest.")
+        verify_freeze_manifest(
+            ROOT,
+            args.freeze_manifest.resolve(),
+            expected_device=args.device,
+            expected_precision=args.precision,
+            config=cfg,
+        )
 
+    torch.set_num_threads(1)
+    torch.set_float32_matmul_precision(args.precision)
     t0 = time.perf_counter()
     out_dir = args.output.resolve()
     shard_dir = out_dir / "_shards"
     shard_dir.mkdir(parents=True, exist_ok=True)
     before = frozen_checkpoints(ROOT, ("td3_4auv.pt",))
 
-    # Build exact fresh job specs per label (zero cross-method copying).
     config_map = {lbl: (m, pl) for lbl, m, pl in CP_CONFIGS}
     all_parts: List[pd.DataFrame] = []
     expected_total: set[tuple[str, str, int]] = set()
+    mp_ctx = multiprocessing.get_context("spawn")
 
-    with ProcessPoolExecutor(max_workers=args.workers, initializer=_worker_init) as ex:
+    with ProcessPoolExecutor(
+        max_workers=args.workers,
+        mp_context=mp_ctx,
+        initializer=_worker_init,
+        initargs=(args.precision,),
+    ) as ex:
         for label in CP_LABELS:
             method_key, planner = config_map[label]
             sc_list = list(CONTROL_PLANE_SCENARIOS)
@@ -152,8 +181,22 @@ def main() -> None:
                         sc_list.append(sc)
             expected_keys = {(label, sc, sd) for sc in sc_list for sd in seeds}
             expected_total |= expected_keys
+            shard_meta = build_shard_metadata(
+                ROOT,
+                device_name=args.device,
+                precision=args.precision,
+                config=cfg,
+                scope={
+                    "label": label,
+                    "method": method_key,
+                    "planner": planner,
+                    "scenarios": sc_list,
+                    "seeds": seeds,
+                    "max_steps": args.max_steps,
+                },
+            )
             shard_path = shard_dir / f"{label}.csv"
-            if _shard_valid(shard_path, expected_keys):
+            if _shard_valid(shard_path, expected_keys, shard_meta):
                 sub_df = pd.read_csv(shard_path)
                 print(f"  [reuse verified] {shard_path.name} ({len(sub_df)} rows)", flush=True)
             else:
@@ -162,10 +205,11 @@ def main() -> None:
                 chunks = [jobs[i::n_chunks] for i in range(n_chunks) if jobs[i::n_chunks]]
                 new_rows: List[Dict[str, Any]] = []
                 mt0 = time.perf_counter()
-                for res in ex.map(_run_job_batch, [(ch, args.device) for ch in chunks]):
+                for res in ex.map(_run_job_batch, [(ch, args.device, args.max_steps) for ch in chunks]):
                     new_rows.extend(res)
                 sub_df = pd.DataFrame(new_rows)
                 sub_df.to_csv(shard_path, index=False)
+                write_shard_metadata(shard_path, shard_meta)
                 print(f"  [done] {label}: {len(sub_df)} eps in {time.perf_counter() - mt0:.1f}s", flush=True)
             all_parts.append(sub_df)
 
@@ -177,6 +221,8 @@ def main() -> None:
     actual_total = {(str(r.label), str(r.scenario), int(r.seed)) for r in df[["label", "scenario", "seed"]].itertuples(index=False)}
     if len(df) != len(expected_total) or actual_total != expected_total:
         raise RuntimeError(f"Key mismatch on merge: rows={len(df)}, unique={len(actual_total)}, expected={len(expected_total)}")
+    if set(df["device"].astype(str).unique()) != {args.device}:
+        raise RuntimeError(f"Device mismatch: got {df['device'].unique().tolist()}, expected [{args.device!r}]")
     df.to_csv(out_dir / "metrics.csv", index=False)
 
     metrics = [
@@ -233,6 +279,7 @@ def main() -> None:
         "n_seeds": len(seeds),
         "seeds": seeds,
         "device": args.device,
+        "precision": args.precision,
         "devices_present": sorted(str(v) for v in df["device"].unique()),
         "all_slot_budgets_ok": bool(df["slot_budget_ok"].all()),
         "max_usv_distance": float(df["usv_distance"].max()),

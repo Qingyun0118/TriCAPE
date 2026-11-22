@@ -92,8 +92,9 @@ class TopologyEnv(PursuitEnv):
     def _positions(self):
         return np.vstack((self.usv_pos, self.auv_pos))
 
-    def estimated_geometry(self):
-        rel = self.cached_auv - self.cached_target
+    def estimated_geometry(self, target=None):
+        target = self.cached_target if target is None else target
+        rel = self.cached_auv - target
         radius = np.linalg.norm(rel, axis=1)
         angles = np.sort(np.mod(np.arctan2(rel[:, 1], rel[:, 0]), 2 * np.pi))
         gap = float(np.max(np.diff(np.r_[angles, angles[0] + 2 * np.pi])))
@@ -113,7 +114,10 @@ class TopologyEnv(PursuitEnv):
     def _escape_risk(self, geom):
         if not getattr(self, "_topology_ready", False):
             return super()._escape_risk(geom)
-        offset = np.linalg.norm(self.cached_target - self.cached_auv.mean(axis=0))
+        return self._estimated_risk(geom, self.cached_target)
+
+    def _estimated_risk(self, geom, target):
+        offset = np.linalg.norm(target - self.cached_auv.mean(axis=0))
         return float(np.clip(.45 * np.clip(geom["max_gap"] / (1.8 * ideal_gap(4)), 0, 1.5)
                              + .35 * np.clip(geom["radius_error"] / (2 * self.cfg.radial_tolerance), 0, 1.5)
                              + .20 * offset / 18, 0, 1.5))
@@ -122,9 +126,10 @@ class TopologyEnv(PursuitEnv):
         # Surface motion uses arrived estimates, including the risk calculation.
         return super().plan_usv(planner, drift, self.estimated_geometry())
 
-    def control_info(self):
-        geom = self.estimated_geometry()
-        return {**geom, "risk": self._escape_risk(geom), "aoi": float(self.aoi.mean()),
+    def control_info(self, target=None):
+        target = self.cached_target if target is None else target
+        geom = self.estimated_geometry(target)
+        return {**geom, "risk": self._estimated_risk(geom, target), "aoi": float(self.aoi.mean()),
                 "per": float(self.per_ema.mean()), "control_ratio": self.control_ratio,
                 "current_displacement_x": 0.0, "current_displacement_y": 0.0}
 

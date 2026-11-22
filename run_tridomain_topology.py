@@ -3,12 +3,8 @@
 Evaluates 6 methods across the exact 19-condition topology fault matrix from Experiments 2/3
 (none + 6 fault families x 3 severity levels: random_loss, burst_loss, single_link,
 multi_link, node_failure, snr_drop) over all 30 formal test seeds (0-29):
-  - Reuses exact 30-seed active-mode baselines (`fixed_base`, `heuristic_base`, `learning_base`)
-    from `results/topology/full_study_20261114_evaluation_2seeds/metrics.csv` (seed0+seed1 avg for learning).
-  - Runs fresh matched 30-seed episodes for:
-      1. `hyst_topo_only`         (pure HysteresisNeedTopology on original CAMPE + ActiveSensingPlanner)
-      2. `fixed_triloop`          (Fixed star + Tri-Domain Closed-Loop, isolating closed-loop without dynamic topology)
-      3. `tridomain_topo_unified` (Full Unified: HysteresisNeedTopology + Tri-Domain Closed-Loop + USV co-opt)
+  - Evaluates fixed, heuristic, learning and the three tri-domain variants
+    under the same runtime and complete fault matrix.
   - Plus a non-stationary OOD + multi-hop fault compound stress suite (`joint`, `strong_current`, `deceptive_target`
     paired with `single_link` L2, `burst_loss` L2, `snr_drop` L2, `multi_link` L1) across 30 formal test seeds!
 
@@ -28,6 +24,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import time
@@ -38,13 +35,19 @@ import pandas as pd
 import torch
 
 from campe.config import SimConfig
-from campe.oracle_diagnosis import paired_t_summary
-from campe.runtime import frozen_checkpoints, resolve_device, runtime_metadata
+from campe.experiment_guard import (
+    build_shard_metadata,
+    shard_metadata_matches,
+    verify_freeze_manifest,
+    write_freeze_manifest,
+    write_shard_metadata,
+)
+from campe.oracle_diagnosis import paired_seed_means, paired_t_summary
+from campe.runtime import frozen_checkpoints, resolve_device, runtime_metadata, sha256
 from campe.topology_network import FaultSpec
 from campe.tridomain_topology import run_tridomain_topology_episode
 
 ROOT = Path(__file__).resolve().parent
-BASE_TOPO_CSV = ROOT / "results/topology/full_study_20261114_evaluation_2seeds/metrics.csv"
 PPO_CKPTS: Tuple[Path, ...] = (
     ROOT / "results/topology/full_study_20261114/training/seed0/best.pt",
     ROOT / "results/topology/full_study_20261114/training/seed1/best.pt",
@@ -73,11 +76,7 @@ ALL_METHODS: Tuple[str, ...] = (
     "tridomain_topo_unified",
 )
 
-NEW_METHODS: Tuple[str, ...] = (
-    "hyst_topo_only",
-    "fixed_triloop",
-    "tridomain_topo_unified",
-)
+NONSTAT_METHODS = ("fixed_base", "learning_base", "hyst_topo_only", "fixed_triloop", "tridomain_topo_unified")
 
 NONSTAT_STRESS: List[Tuple[str, str, int]] = [
     ("joint", "single_link", 2),
@@ -87,95 +86,49 @@ NONSTAT_STRESS: List[Tuple[str, str, int]] = [
 ]
 
 
-def _worker_init() -> None:
+def _worker_init(precision: str) -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     torch.set_num_threads(1)
+    torch.set_float32_matmul_precision(precision)
 
 
-def _run_main_batch(args_tuple: Tuple[str, List[Tuple[str, int, int]], str]) -> List[Dict[str, Any]]:
-    method_key, jobs, device = args_tuple
-    cfg = SimConfig()
+def _run_main_batch(args_tuple: Tuple[str, List[Tuple[str, int, int]], str, int | None]) -> List[Dict[str, Any]]:
+    method_key, jobs, device_name, max_steps = args_tuple
+    jobs_with_scenario = [("source", family, level, seed) for family, level, seed in jobs]
+    return _run_nonstat_batch((method_key, jobs_with_scenario, device_name, max_steps))
+
+
+def _run_nonstat_batch(args_tuple: Tuple[str, List[Tuple[str, str, int, int]], str, int | None]) -> List[Dict[str, Any]]:
+    method_key, jobs, device_name, max_steps = args_tuple
+    device = resolve_device(device_name)
+    cfg = SimConfig() if max_steps is None else SimConfig(max_steps=max_steps)
     rows: List[Dict[str, Any]] = []
-    for fam, lvl, sd in jobs:
-        fault = FaultSpec(family=fam, level=lvl, start=45.0, duration=150.0)
-        r = run_tridomain_topology_episode(
-            ROOT, cfg, method_key, fault, sd,
-            scenario="source", device=device, record=True,
-        )
-        rows.append(r)
-    return rows
-
-
-def _run_nonstat_batch(args_tuple: Tuple[str, List[Tuple[str, str, int, int]], str]) -> List[Dict[str, Any]]:
-    method_key, jobs, device = args_tuple
-    cfg = SimConfig()
-    rows: List[Dict[str, Any]] = []
-    for sc, fam, lvl, sd in jobs:
-        fault = FaultSpec(family=fam, level=lvl, start=45.0, duration=150.0)
+    for scenario, family, level, seed in jobs:
+        fault = FaultSpec(family=family, level=level, start=45.0, duration=150.0)
         if method_key == "learning_base":
-            # Match main19 2-checkpoint averaging protocol across seed0 and seed1 PPO weights.
             sub_rows = [
                 run_tridomain_topology_episode(
-                    ROOT, cfg, method_key, fault, sd,
-                    scenario=sc, device=device, learning_checkpoint=ckpt, record=True,
+                    ROOT, cfg, method_key, fault, seed,
+                    scenario=scenario, device=str(device), learning_checkpoint=ckpt, record=True,
                 )
                 for ckpt in PPO_CKPTS
             ]
-            avg_row = dict(sub_rows[0])
-            for k, v in sub_rows[0].items():
-                if isinstance(v, (int, float, np.number)) and not isinstance(v, bool):
-                    vals = [float(sr[k]) for sr in sub_rows if k in sr and pd.notna(sr[k])]
-                    avg_row[k] = float(np.mean(vals)) if vals else float("nan")
-                elif isinstance(v, bool):
-                    avg_row[k] = all(bool(sr.get(k, False)) for sr in sub_rows)
-            rows.append(avg_row)
+            row = dict(sub_rows[0])
+            for key, value in sub_rows[0].items():
+                if isinstance(value, bool):
+                    row[key] = all(bool(item[key]) for item in sub_rows)
+                elif isinstance(value, (int, float, np.number)) and key not in {"seed", "level"}:
+                    values = [float(item[key]) for item in sub_rows if pd.notna(item[key])]
+                    row[key] = float(np.mean(values)) if values else float("nan")
         else:
-            r = run_tridomain_topology_episode(
-                ROOT, cfg, method_key, fault, sd,
-                scenario=sc, device=device, record=True,
+            row = run_tridomain_topology_episode(
+                ROOT, cfg, method_key, fault, seed, scenario=scenario, device=str(device), record=True,
             )
-            rows.append(r)
+        row["device"] = str(device)
+        rows.append(row)
     return rows
-
-
-def _load_reused_active_baselines(seeds: Sequence[int]) -> pd.DataFrame:
-    """Load exact active-mode baselines from full_study_20261114_evaluation_2seeds/metrics.csv."""
-    raw = pd.read_csv(BASE_TOPO_CSV, low_memory=False)
-    seed_set = set(int(s) for s in seeds)
-    sub = raw[
-        (raw["experiment_role"] == "main")
-        & (raw["uav_mode"] == "active")
-        & (raw["method"].isin(["fixed", "heuristic", "learning"]))
-        & (raw["test_seed"].astype(int).isin(seed_set))
-    ].copy()
-    sub["seed"] = sub["test_seed"].astype(int)
-    sub["switches_per_minute"] = sub["switching_frequency_hz"] * 60.0
-
-    num_cols = [
-        "formation_score",
-        "capture_success_medium",
-        "capture_success_strict",
-        "during_fault_score_mean",
-        "connectivity_ratio_mean",
-        "coverage_ratio_mean",
-        "aoi_online_mean",
-        "during_fault_aoi_online_mean",
-        "during_fault_connectivity_ratio_mean",
-        "switches_per_minute",
-        "delivery_ratio",
-        "radius_error",
-        "usv_distance",
-        "uav_energy",
-    ]
-    present = [c for c in num_cols if c in sub.columns]
-    grouped = sub.groupby(["method", "fault_family", "level", "seed"], as_index=False)[present].mean()
-    mapping = {"fixed": "fixed_base", "heuristic": "heuristic_base", "learning": "learning_base"}
-    grouped["topo_method"] = grouped["method"].map(mapping)
-    grouped["acoustic_budget_ok"] = True
-    grouped["rf_budget_ok"] = True
-    return grouped
 
 
 def _build_reports(
@@ -255,17 +208,15 @@ def _build_reports(
             c_sub = sdf[sdf["topo_method"] == champ]
             if c_sub.empty:
                 continue
-            c_seed = c_sub.groupby("seed")[test_metrics].mean()
             for ref in ("fixed_base", "heuristic_base", "learning_base", "hyst_topo_only", "fixed_triloop"):
                 if ref == champ:
                     continue
                 r_sub = sdf[sdf["topo_method"] == ref]
                 if r_sub.empty:
                     continue
-                r_seed = r_sub.groupby("seed")[test_metrics].mean()
-                common = c_seed.index.intersection(r_seed.index)
+                c_seed, r_seed = paired_seed_means(c_sub, r_sub, test_metrics, ("fault_family", "level"))
                 for m in test_metrics:
-                    diffs = (c_seed.loc[common, m] - r_seed.loc[common, m]).dropna().to_numpy(dtype=np.float64)
+                    diffs = (c_seed[m] - r_seed[m]).dropna().to_numpy(dtype=np.float64)
                     if len(diffs) < 2:
                         continue
                     st = paired_t_summary(diffs)
@@ -273,8 +224,8 @@ def _build_reports(
                         "scope": scope_name,
                         "comparison": f"{champ} - {ref}",
                         "metric": m,
-                        "champ_mean": float(c_seed.loc[common, m].mean()),
-                        "ref_mean": float(r_seed.loc[common, m].mean()),
+                        "champ_mean": float(c_seed[m].mean()),
+                        "ref_mean": float(r_seed[m].mean()),
                         "delta_mean": st["mean"],
                         "delta_ci_low": st["ci_low"],
                         "delta_ci_high": st["ci_high"],
@@ -301,14 +252,17 @@ def _build_reports(
         nonstat_sum = pd.DataFrame(ns_rows)
         nonstat_sum.to_csv(out_dir / "nonstationary_summary.csv", index=False)
 
-    # 5. Concise Chinese markdown report
+    # 5. Concise Chinese markdown report (dynamic seed split label)
+    seeds_used = sorted(int(s) for s in main_df["seed"].unique())
+    uses_reserved_test = any(0 <= s <= 29 for s in seeds_used)
+    seed_label = f"{len(seeds_used)} 正式测试种子 {seeds_used[0]}–{seeds_used[-1]}" if uses_reserved_test else f"{len(seeds_used)} 开发种子 {seeds_used[0]}–{seeds_used[-1]}"
     lines = [
-        "# 第三优先：三域因果闭环 × 动态多跳水声拓扑联合评估（30 正式测试种子 0–29）",
+        f"# 第三优先：三域因果闭环 × 动态多跳水声拓扑联合评估（{seed_label}）",
         "",
-        f"- 原 19 工况矩阵（`none` + 6 类故障 × 3 档强度）× 30 测试种子（0–29），总计 {len(main_df)} 条方法-回合记录",
-        f"- 全部新增回合水声预算合规：`{bool(main_df['acoustic_budget_ok'].all())}`；RF 预算合规：`{bool(main_df['rf_budget_ok'].all())}`；最大 USV 航程：`{float(main_df['usv_distance'].max()):.2f} m`",
+        f"- 原 19 工况矩阵（`none` + 6 类故障 × 3 档强度）× {seed_label}，总计 {len(main_df)} 条方法-回合记录",
+        f"- 全部新增回合水声预算合规：`{bool(main_df['acoustic_budget_ok'].all())}`；RF 预算合规：`{bool(main_df['rf_budget_ok'].all())}`；RF 因果合规：`{bool(main_df['rf_causality_ok'].all())}`；空中运动约束合规：`{bool(main_df['aerial_motion_constraints_ok'].all())}`；最大 USV 航程：`{float(main_df['usv_distance'].max()):.2f} m`",
         "",
-        "## 1. 全 19 工况总体表现（30 正式测试种子，Active UAV 协议对齐）",
+        f"## 1. 全 19 工况总体表现（{seed_label}，Active UAV 协议对齐）",
         "",
         "| 方法 | 任务分数↑ | 中等成功率↑ | 故障期分数↑ | 在线连通率↑ | 在线 AoI↓ (s) | 切换频率↓ (次/分) | 投递率↑ | UAV 能耗 (J) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -321,7 +275,7 @@ def _build_reports(
             f"{r['uav_energy']:.0f} |"
         )
     lines.append("")
-    lines.append("## 2. 分故障族任务分数（30 正式测试种子）")
+    lines.append(f"## 2. 分故障族任务分数（{seed_label}）")
     lines.append("")
     piv_sc = fam_df.pivot(index="fault_family", columns="topo_method", values="formation_score").reindex(
         index=("none",) + FAMILIES, columns=list(ALL_METHODS)
@@ -333,7 +287,7 @@ def _build_reports(
     lines.append("")
 
     if not nonstat_sum.empty:
-        lines.append("## 3. 非平稳环境漂移 × 多跳水声故障复合压力测试（30 正式测试种子）")
+        lines.append(f"## 3. 非平稳环境漂移 × 多跳水声故障复合压力测试（{seed_label}）")
         lines.append("")
         lines.append("| 方法 | 任务分数↑ | 中等成功率↑ | 故障期分数↑ | 在线连通率↑ | 在线 AoI↓ (s) | 切换频率↓ (次/分) | 投递率↑ |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
@@ -351,9 +305,13 @@ def _build_reports(
         "wall_seconds": round(wall_sec, 1),
         "main19_rows": int(len(main_df)),
         "nonstat_rows": int(len(nonstat_df)),
-        "all_acoustic_budget_ok": bool(main_df["acoustic_budget_ok"].all()),
-        "all_rf_budget_ok": bool(main_df["rf_budget_ok"].all()),
-        "max_usv_distance": float(main_df["usv_distance"].max()),
+        "all_acoustic_budget_ok": bool(main_df["acoustic_budget_ok"].all() and nonstat_df["acoustic_budget_ok"].all()),
+        "all_rf_budget_ok": bool(main_df["rf_budget_ok"].all() and nonstat_df["rf_budget_ok"].all()),
+        "all_rf_causality_ok": bool(main_df["rf_causality_ok"].all() and nonstat_df["rf_causality_ok"].all()),
+        "all_air_motion_ok": bool(
+            main_df["aerial_motion_constraints_ok"].all() and nonstat_df["aerial_motion_constraints_ok"].all()
+        ),
+        "max_usv_distance": float(max(main_df["usv_distance"].max(), nonstat_df["usv_distance"].max())),
         "overall": overall_df.to_dict("records"),
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -375,35 +333,23 @@ def _parse_seeds(raw: Sequence[str]) -> List[int]:
     return list(dict.fromkeys(seeds))
 
 
-def _main_shard_valid(path: Path, method_key: str, seeds: Sequence[int]) -> bool:
-    if not path.is_file():
-        return False
-    try:
-        df = pd.read_csv(path, usecols=["topo_method", "fault_family", "level", "seed"])
-    except Exception:
-        return False
-    expected = {(method_key, fam, int(lvl), int(sd)) for fam, lvl in MAIN_CONDITIONS for sd in seeds}
-    if len(df) != len(expected):
-        return False
-    actual = {(str(r.topo_method), str(r.fault_family), int(r.level), int(r.seed)) for r in df.itertuples(index=False)}
-    return actual == expected
+MAIN_KEY_COLUMNS = ("topo_method", "fault_family", "level", "seed")
+NONSTAT_KEY_COLUMNS = ("topo_method", "scenario", "fault_family", "level", "seed")
 
 
-def _ns_shard_valid(path: Path, method_key: str, seeds: Sequence[int]) -> bool:
-    if not path.is_file():
+def _matrix_matches(df, columns, expected_keys, device):
+    actual = set(df[list(columns)].itertuples(index=False, name=None))
+    return len(df) == len(expected_keys) and actual == expected_keys and set(df["device"]) == {device}
+
+
+def _shard_valid(path, columns, expected_keys, expected_meta):
+    if not path.is_file() or not shard_metadata_matches(path, expected_meta):
         return False
     try:
-        df = pd.read_csv(path, usecols=["topo_method", "scenario", "fault_family", "level", "seed"])
-    except Exception:
+        df = pd.read_csv(path, usecols=[*columns, "device"])
+    except (ValueError, OSError):
         return False
-    expected = {(method_key, sc, fam, int(lvl), int(sd)) for sc, fam, lvl in NONSTAT_STRESS for sd in seeds}
-    if len(df) != len(expected):
-        return False
-    actual = {
-        (str(r.topo_method), str(r.scenario), str(r.fault_family), int(r.level), int(r.seed))
-        for r in df.itertuples(index=False)
-    }
-    return actual == expected
+    return _matrix_matches(df, columns, expected_keys, expected_meta["device"])
 
 
 def main() -> None:
@@ -412,55 +358,90 @@ def main() -> None:
     parser.add_argument("--seeds", nargs="+", default=["1000-1009"])
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--precision", choices=("high", "highest"), default="high")
+    parser.add_argument("--max-steps", type=int)
     parser.add_argument("--allow-test-seeds", action="store_true")
     parser.add_argument("--freeze-manifest", type=Path)
+    parser.add_argument("--write-freeze-manifest", type=Path)
     args = parser.parse_args()
 
     seeds = _parse_seeds(args.seeds)
+    if any(s < 0 for s in seeds):
+        parser.error("seeds must be nonnegative")
+    if args.max_steps is not None and args.max_steps < 1:
+        parser.error("max-steps must be positive")
+    cfg = SimConfig() if args.max_steps is None else SimConfig(max_steps=args.max_steps)
+    if args.write_freeze_manifest is not None:
+        write_freeze_manifest(
+            ROOT, args.write_freeze_manifest, device_name=args.device, precision=args.precision,
+            config=cfg, extra_checkpoints=PPO_CKPTS,
+        )
+        print(f"Wrote freeze manifest to {args.write_freeze_manifest.resolve()}", flush=True)
+        return
     uses_reserved = any(0 <= s <= 29 for s in seeds)
     if uses_reserved and not args.allow_test_seeds:
         raise RuntimeError("Seeds 0-29 are reserved; pass --allow-test-seeds --freeze-manifest <path> after freeze.")
     if uses_reserved:
-        if args.freeze_manifest is None or not args.freeze_manifest.is_file():
+        if args.freeze_manifest is None:
             raise RuntimeError("Reserved test seeds require a valid --freeze-manifest.")
-        manifest = json.loads(args.freeze_manifest.read_text(encoding="utf-8"))
-        if manifest.get("source_hashes") != runtime_metadata(ROOT, resolve_device(args.device))["source_hashes"]:
-            raise RuntimeError("Source hashes do not match --freeze-manifest.")
+        verify_freeze_manifest(
+            ROOT,
+            args.freeze_manifest.resolve(),
+            expected_device=args.device,
+            expected_precision=args.precision,
+            config=cfg,
+            extra_checkpoints=PPO_CKPTS,
+        )
 
+    torch.set_num_threads(1)
+    torch.set_float32_matmul_precision(args.precision)
     t0 = time.perf_counter()
     out_dir = args.output.resolve()
     shard_dir = out_dir / "_shards"
     shard_dir.mkdir(parents=True, exist_ok=True)
     before = frozen_checkpoints(ROOT, ("td3_4auv.pt",))
+    ppo_before = {path: sha256(path) for path in PPO_CKPTS}
+    metadata = runtime_metadata(ROOT, resolve_device(args.device))
+    execution = {key: metadata[key] for key in ("python", "executable", "platform", "versions", "cuda", "gpu")}
 
     main_parts: List[pd.DataFrame] = []
-    can_reuse_base = all(0 <= s <= 29 for s in seeds) and args.device == "cuda"
-    if can_reuse_base:
-        reused_base = _load_reused_active_baselines(seeds)
-        print(f"Loaded {len(reused_base)} reused CUDA active baseline rows from BASE_TOPO_CSV", flush=True)
-        main_parts.append(reused_base)
-        methods_to_run = list(NEW_METHODS)
-    else:
-        methods_to_run = ["fixed_base", "hyst_topo_only", "fixed_triloop", "tridomain_topo_unified"]
-
-    with ProcessPoolExecutor(max_workers=args.workers, initializer=_worker_init) as ex:
+    main_keys: set[tuple] = set()
+    nonstat_keys: set[tuple] = set()
+    mp_ctx = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=args.workers,
+        mp_context=mp_ctx,
+        initializer=_worker_init,
+        initargs=(args.precision,),
+    ) as ex:
         # Part 1: Main 19-condition topology benchmark
-        for m_key in methods_to_run:
+        for m_key in ALL_METHODS:
+            jobs = [(fam, lvl, sd) for (fam, lvl) in MAIN_CONDITIONS for sd in seeds]
+            expected_keys = {(m_key, fam, lvl, sd) for fam, lvl, sd in jobs}
+            main_keys.update(expected_keys)
+            shard_meta = build_shard_metadata(
+                ROOT,
+                device_name=args.device,
+                precision=args.precision,
+                config=cfg,
+                extra_checkpoints=PPO_CKPTS,
+                scope={"suite": "main19", "method": m_key, "jobs": jobs, "runtime": execution},
+            )
             shard_path = shard_dir / f"main19__{m_key}.csv"
-            if _main_shard_valid(shard_path, m_key, seeds):
+            if _shard_valid(shard_path, MAIN_KEY_COLUMNS, expected_keys, shard_meta):
                 sub_df = pd.read_csv(shard_path)
                 print(f"  [reuse verified] {shard_path.name} ({len(sub_df)} rows)", flush=True)
             else:
-                jobs = [(fam, lvl, sd) for (fam, lvl) in MAIN_CONDITIONS for sd in seeds]
                 n_chunks = max(args.workers * 3, 18)
                 chunks = [jobs[i::n_chunks] for i in range(n_chunks) if jobs[i::n_chunks]]
-                batch_args = [(m_key, ch, args.device) for ch in chunks]
+                batch_args = [(m_key, ch, args.device, args.max_steps) for ch in chunks]
                 rows: List[Dict[str, Any]] = []
                 mt0 = time.perf_counter()
                 for res in ex.map(_run_main_batch, batch_args):
                     rows.extend(res)
                 sub_df = pd.DataFrame(rows)
                 sub_df.to_csv(shard_path, index=False)
+                write_shard_metadata(shard_path, shard_meta)
                 print(
                     f"  [done] main19/{m_key}: {len(sub_df)} eps in {time.perf_counter() - mt0:.1f}s "
                     f"| score={sub_df['formation_score'].mean():.4f} med={sub_df['capture_success_medium'].mean()*100:.1f}% "
@@ -471,22 +452,33 @@ def main() -> None:
 
         # Part 2: Non-stationary OOD + multi-hop fault compound stress suite
         ns_parts: List[pd.DataFrame] = []
-        for m_key in ("fixed_base", "learning_base", "hyst_topo_only", "fixed_triloop", "tridomain_topo_unified"):
+        for m_key in NONSTAT_METHODS:
+            jobs = [(sc, fam, lvl, sd) for (sc, fam, lvl) in NONSTAT_STRESS for sd in seeds]
+            expected_keys = {(m_key, sc, fam, lvl, sd) for sc, fam, lvl, sd in jobs}
+            nonstat_keys.update(expected_keys)
+            shard_meta = build_shard_metadata(
+                ROOT,
+                device_name=args.device,
+                precision=args.precision,
+                config=cfg,
+                extra_checkpoints=PPO_CKPTS,
+                scope={"suite": "nonstat", "method": m_key, "jobs": jobs, "runtime": execution},
+            )
             shard_path = shard_dir / f"nonstat__{m_key}.csv"
-            if _ns_shard_valid(shard_path, m_key, seeds):
+            if _shard_valid(shard_path, NONSTAT_KEY_COLUMNS, expected_keys, shard_meta):
                 sub_df = pd.read_csv(shard_path)
                 print(f"  [reuse verified] {shard_path.name} ({len(sub_df)} rows)", flush=True)
             else:
-                jobs = [(sc, fam, lvl, sd) for (sc, fam, lvl) in NONSTAT_STRESS for sd in seeds]
                 n_chunks = max(args.workers * 2, 12)
                 chunks = [jobs[i::n_chunks] for i in range(n_chunks) if jobs[i::n_chunks]]
-                batch_args = [(m_key, ch, args.device) for ch in chunks]
+                batch_args = [(m_key, ch, args.device, args.max_steps) for ch in chunks]
                 rows = []
                 mt0 = time.perf_counter()
                 for res in ex.map(_run_nonstat_batch, batch_args):
                     rows.extend(res)
                 sub_df = pd.DataFrame(rows)
                 sub_df.to_csv(shard_path, index=False)
+                write_shard_metadata(shard_path, shard_meta)
                 print(
                     f"  [done] nonstat/{m_key}: {len(sub_df)} eps in {time.perf_counter() - mt0:.1f}s "
                     f"| score={sub_df['formation_score'].mean():.4f} med={sub_df['capture_success_medium'].mean()*100:.1f}% "
@@ -496,16 +488,15 @@ def main() -> None:
             ns_parts.append(sub_df)
 
     after = frozen_checkpoints(ROOT, ("td3_4auv.pt",))
-    if after != before:
+    if after != before or {path: sha256(path) for path in PPO_CKPTS} != ppo_before:
         raise RuntimeError("Frozen checkpoint hashes changed!")
 
     main_df = pd.concat(main_parts, ignore_index=True)
     nonstat_df = pd.concat(ns_parts, ignore_index=True)
-    # Verify exact unique keys on merged tables.
-    if main_df.duplicated(subset=["topo_method", "fault_family", "level", "seed"]).any():
-        raise RuntimeError("Duplicate keys detected in main19 merge!")
-    if nonstat_df.duplicated(subset=["topo_method", "scenario", "fault_family", "level", "seed"]).any():
-        raise RuntimeError("Duplicate keys detected in nonstationary merge!")
+    if not _matrix_matches(main_df, MAIN_KEY_COLUMNS, main_keys, args.device):
+        raise RuntimeError("Incomplete, duplicate, or mismatched main19 rows")
+    if not _matrix_matches(nonstat_df, NONSTAT_KEY_COLUMNS, nonstat_keys, args.device):
+        raise RuntimeError("Incomplete, duplicate, or mismatched nonstationary rows")
     main_df.to_csv(out_dir / "metrics_main19.csv", index=False)
     nonstat_df.to_csv(out_dir / "metrics_nonstationary.csv", index=False)
 

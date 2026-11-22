@@ -80,6 +80,7 @@ class CausalEvidence:
     acoustic_bias_norm: float       # statistically gated acoustic bias norm (m)
     uav_target_age: float           # seconds since last UAV target detection
     uav_obs_age: float              # seconds since last UAV RF packet
+    intent_alternatives: Optional[Tuple[np.ndarray, np.ndarray]] = None
 
 
 class TargetIntentEstimator:
@@ -265,24 +266,16 @@ class TargetIntentEstimator:
             kept_history = list(self._state_history[:anchor_idx + 1])
             prior_epochs = [ts for ts, _, _ in self._state_history[anchor_idx + 1:] if ts < now - 1e-9]
             relevant = [m for m in self._meas_history if m[0] > t_cur + 1e-9 and m[0] <= now + 1e-9]
+        elif self._state_history and self._state_history[0][0] <= 1e-9:
+            t_cur = 0.0
+            x_cur = self._init_x.copy()
+            P_cur = self._init_P.copy()
+            kept_history = []
+            prior_epochs = [ts for ts, _, _ in self._state_history if ts > 1e-9 and ts < now - 1e-9]
+            relevant = [m for m in self._meas_history if m[0] >= -1e-9 and m[0] <= now + 1e-9]
         else:
-            # Rewinding to or before the earliest retained snapshot.
-            first_ts = self._state_history[0][0]
-            if first_ts <= 1e-9:
-                t_cur = 0.0
-                x_cur = self._init_x.copy()
-                P_cur = self._init_P.copy()
-                kept_history = []
-                prior_epochs = [ts for ts, _, _ in self._state_history if ts > 1e-9 and ts < now - 1e-9]
-                relevant = [m for m in self._meas_history if m[0] >= -1e-9 and m[0] <= now + 1e-9]
-            else:
-                # Measurement predates retained replay window; anchor at earliest snapshot and only replay strictly after it.
-                t_cur, x_anc, P_anc = self._state_history[0]
-                x_cur = x_anc.copy()
-                P_cur = P_anc.copy()
-                kept_history = [self._state_history[0]]
-                prior_epochs = [ts for ts, _, _ in self._state_history[1:] if ts < now - 1e-9]
-                relevant = [m for m in self._meas_history if m[0] > t_cur + 1e-9 and m[0] <= now + 1e-9]
+            # No prior snapshot exists before rewind_time beyond retained window.
+            return
 
         relevant.sort(key=lambda item: (item[0], 0 if item[1] == "uav" else 1))
         eff_bias = self.acoustic_bias
@@ -373,38 +366,44 @@ class TargetIntentEstimator:
         self._last_auv_pos = cached_auv.copy()
         accel_var = float(np.clip(0.50 + 1.15 * self.intent_innovation_ema + 0.65 * self.turn_rate_ema, 0.40, 2.6))
         window_floor = self._state_history[0][0] if self._state_history else 0.0
+        min_replay_age_t = max(now - 5.0, window_floor + 1e-9) if window_floor > 1e-9 else 0.0
+
+        def _within_replay_window(sample_t: float) -> bool:
+            if window_floor <= 1e-9:
+                return sample_t >= -1e-9
+            return sample_t >= min_replay_age_t - 1e-12
 
         uav_detected_now = False
         rewind_to: Optional[float] = None
 
         if aerial_is_new and aerial_obs is not None:
-            self.last_uav_obs_time = float(aerial_obs["time"])
-            if aerial_obs.get("target") is not None:
-                obs_t = float(aerial_obs["time"])
-                if obs_t >= window_floor - 1e-9 or window_floor <= 1e-9:
-                    z_uav = np.asarray(aerial_obs["target"], dtype=np.float64)
-                    R_uav = np.asarray(aerial_obs["target_cov"], dtype=np.float64)
-                    R_uav = np.maximum(R_uav, np.eye(2) * 0.08)
-                    self._meas_history.append((obs_t, "uav", z_uav, R_uav))
-                    self.last_uav_detect_time = obs_t
-                    self.last_uav_target_z = z_uav.copy()
-                    self.last_uav_target_time = obs_t
-                    uav_detected_now = True
-                    rewind_to = obs_t if rewind_to is None else min(rewind_to, obs_t)
+            obs_t = float(aerial_obs["time"])
+            self.last_uav_obs_time = obs_t
+            if aerial_obs.get("target") is not None and _within_replay_window(obs_t):
+                z_uav = np.asarray(aerial_obs["target"], dtype=np.float64)
+                R_uav = np.asarray(aerial_obs["target_cov"], dtype=np.float64)
+                R_uav = np.maximum(R_uav, np.eye(2) * 0.08)
+                self._meas_history.append((obs_t, "uav", z_uav, R_uav))
+                self.last_uav_detect_time = obs_t
+                self.last_uav_target_z = z_uav.copy()
+                self.last_uav_target_time = obs_t
+                uav_detected_now = True
+                rewind_to = obs_t if rewind_to is None else min(rewind_to, obs_t)
 
         ac_list: List[Tuple[float, np.ndarray, float]] = []
         if acoustic_measurements is not None:
             for obs_t, z_raw, sig in acoustic_measurements:
-                ac_list.append((float(obs_t), np.asarray(z_raw, dtype=np.float64), float(sig)))
+                t_f = float(obs_t)
+                if _within_replay_window(t_f):
+                    ac_list.append((t_f, np.asarray(z_raw, dtype=np.float64), float(sig)))
         elif acoustic_z is not None:
-            ac_list.append((float(now), np.asarray(acoustic_z, dtype=np.float64), float(acoustic_sigma)))
+            if _within_replay_window(float(now)):
+                ac_list.append((float(now), np.asarray(acoustic_z, dtype=np.float64), float(acoustic_sigma)))
 
         has_acoustic = len(ac_list) > 0
         if has_acoustic:
             ac_list.sort(key=lambda item: item[0])
             for ac_t, z_ac, sig_ac in ac_list:
-                if ac_t < window_floor - 1e-9 and window_floor > 1e-9:
-                    continue
                 # Only update raw acoustic bias when UAV visual reference is temporally close to the acoustic sample time.
                 if self.last_uav_target_z is not None and abs(ac_t - self.last_uav_target_time) <= 0.60:
                     dt_proj = ac_t - self.last_uav_target_time
@@ -464,10 +463,12 @@ class TargetIntentEstimator:
             else:
                 self._state_history[-1] = (now, self.x.copy(), self.P.copy())
 
-        cutoff = now - 5.0
+        # Keep state snapshots slightly further back (-5.5s) than the 5.0s OOSM admission horizon
+        # so any accepted measurement strictly has an earlier anchor snapshot in _state_history.
+        cutoff = now - 5.5
         self._state_history = [item for item in self._state_history if item[0] >= cutoff - 1e-9] or [(now, self.x.copy(), self.P.copy())]
         keep_meas_floor = self._state_history[0][0]
-        self._meas_history = [item for item in self._meas_history if item[0] >= keep_meas_floor - 1e-9]
+        self._meas_history = [item for item in self._meas_history if item[0] > keep_meas_floor + 1e-9 or keep_meas_floor <= 1e-9]
 
         # Smooth output velocity gently to keep make_features/kinematic_novelty low-noise.
         vel_alpha = 0.65 if uav_detected_now else 0.45

@@ -978,6 +978,17 @@ def run_oracle_episode(
     return metrics
 
 
+def paired_seed_means(method: pd.DataFrame, reference: pd.DataFrame, metrics: Sequence[str],
+                      conditions: Sequence[str]) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Average only the episode conditions observed for both methods within each seed."""
+    keys = ["seed", *conditions]
+    left = method.set_index(keys, verify_integrity=True)[list(metrics)]
+    right = reference.set_index(keys, verify_integrity=True)[list(metrics)]
+    left, right = left.align(right, join="inner", axis=0)
+    valid = left.notna() & right.notna()
+    return left.where(valid).groupby(level="seed").mean(), right.where(valid).groupby(level="seed").mean()
+
+
 def paired_t_summary(diffs: np.ndarray) -> Dict[str, float]:
     values = np.asarray(diffs, dtype=np.float64)
     values = values[np.isfinite(values)]

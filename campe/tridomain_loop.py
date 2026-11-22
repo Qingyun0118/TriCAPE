@@ -34,10 +34,58 @@ from .oracle_diagnosis import (
     _current_at,
     _interp_delta,
     is_physically_unchanged,
+    paired_seed_means,
     paired_t_summary,
+)
+from .evidence_codec import (
+    DEFAULT_EVIDENCE_CODEC,
+    EVIDENCE_CODECS,
+    NEED_PACKET_BYTES,
+    decode_evidence,
+    decode_needs_bytes,
+    encode_evidence,
+    encode_needs_bytes,
+    evidence_packet_bytes,
 )
 from .policy import AdaptiveController, _clip_norm_np
 from .tridomain_fusion import CausalEvidence, CrossDomainFusionHub
+
+
+EVIDENCE_PACKET_BYTES = evidence_packet_bytes(DEFAULT_EVIDENCE_CODEC)
+EVIDENCE_MIN_RECEIVERS = 2
+CAUSAL_BASELINE = "baseline_causal"
+
+
+def _advance_stale_evidence(ev: CausalEvidence, dt: float, arena_size: float) -> CausalEvidence:
+    """Propagate local held evidence during dropped/budget-blocked downlinks without USV access."""
+    vel_decay = math.exp(-dt / 1.5)
+    new_vel = ev.target_vel * vel_decay
+    new_pos = np.clip(ev.target_pos + 0.5 * (ev.target_vel + new_vel) * dt, 0.0, arena_size)
+    return replace(
+        ev,
+        target_pos=new_pos,
+        target_vel=new_vel,
+        uav_target_age=ev.uav_target_age + dt,
+        uav_obs_age=ev.uav_obs_age + dt,
+        current_freshness=ev.current_freshness * math.exp(-dt / 3.0),
+        uav_maneuver_conf=ev.uav_maneuver_conf * math.exp(-dt / 3.2),
+        uav_phys_shift=ev.uav_phys_shift * math.exp(-dt / 3.2),
+        uav_recent_shift=ev.uav_recent_shift * math.exp(-dt / 3.2 - dt / 10.0),
+        uav_calm_conf=ev.uav_calm_conf * math.exp(-dt / 3.2),
+    )
+
+
+def _evidence_packet(
+    evidence: CausalEvidence,
+    fusion: CrossDomainFusionHub,
+    team: np.ndarray,
+    include_needs: bool,
+    *,
+    codec: str = DEFAULT_EVIDENCE_CODEC,
+) -> CausalEvidence:
+    """Encode to fixed-size binary bytes and decode, matching the acoustic wire."""
+    wire = encode_evidence(evidence, fusion, team, include_needs=include_needs, codec=codec)
+    return decode_evidence(wire, codec=codec)
 
 
 @dataclass(frozen=True)
@@ -57,6 +105,11 @@ TRI_METHODS: Dict[str, TriLoopSpec] = {
     "baseline": TriLoopSpec(
         name="baseline",
         description="Exact legacy_uav CAMPE sidecar baseline",
+        uav_mode="follow",
+    ),
+    "baseline_causal": TriLoopSpec(
+        name="baseline_causal",
+        description="Strictly causal two-domain CAMPE baseline (no UAV fusion, causal info/USV/retransmission)",
         uav_mode="follow",
     ),
     "uav_follow_state": TriLoopSpec(
@@ -191,7 +244,6 @@ def _quick_guard_command(
 def compute_auv_decision_needs(
     obs: Dict[str, np.ndarray],
     evidence: CausalEvidence,
-    fusion: CrossDomainFusionHub,
     controller: "TriLoopController",
     cfg: SimConfig,
 ) -> DecisionNeeds:
@@ -222,7 +274,7 @@ def compute_auv_decision_needs(
     ))
 
     # 2. Decision sensitivity to target intent uncertainty (+/- 1-sigma RLS rollout).
-    delta_hi_traj, delta_lo_traj = fusion.target.predict_perturbed_deltas(team, np.zeros_like(team))
+    delta_hi_traj, delta_lo_traj = evidence.intent_alternatives or (evidence.delta_traj, evidence.delta_traj)
     d_hi = _interp_delta(delta_hi_traj, lead_time, cfg.dt)
     d_lo = _interp_delta(delta_lo_traj, lead_time, cfg.dt)
     cmd_hi = _quick_guard_command(own, auv_vel, evidence.target_pos, d_hi, lead_time, residual_mean, cfg)
@@ -305,6 +357,85 @@ def compute_auv_decision_needs(
         regret_intent=regret_intent,
         regret_current=regret_current,
         auv_needs=tuple(float(v) for v in auv_need_vec),
+    )
+
+
+def merge_usv_local_needs(
+    delivered_needs: DecisionNeeds,
+    evidence: CausalEvidence,
+    fusion: CrossDomainFusionHub,
+    cached_auv: np.ndarray,
+    cached_auv_vel: np.ndarray,
+    latest_auv_residual: np.ndarray,
+    aoi: np.ndarray,
+    per_ema: np.ndarray,
+    cfg: SimConfig,
+) -> DecisionNeeds:
+    """Compute USV-local target/intent decision sensitivity (for 48 B codec without downlink matrices)."""
+    mean_aoi = float(np.mean(aoi))
+    mean_per = float(np.mean(per_ema))
+    lead_time = float(np.clip(0.75 + 1.10 * mean_aoi, 0.65, 2.0))
+
+    eigvals, eigvecs = np.linalg.eigh(evidence.target_cov)
+    max_idx = int(np.argmax(eigvals))
+    sigma_pos = math.sqrt(max(float(eigvals[max_idx]), 1e-4))
+    axis = eigvecs[:, max_idx]
+    delta_nom = _interp_delta(evidence.delta_traj, lead_time, cfg.dt)
+    cmd_p = _quick_guard_command(
+        cached_auv, cached_auv_vel, evidence.target_pos + sigma_pos * axis, delta_nom, lead_time, latest_auv_residual, cfg
+    )
+    cmd_m = _quick_guard_command(
+        cached_auv, cached_auv_vel, evidence.target_pos - sigma_pos * axis, delta_nom, lead_time, latest_auv_residual, cfg
+    )
+    regret_target = float(np.clip(
+        np.mean(np.linalg.norm(cmd_p - cmd_m, axis=1)) / max(cfg.auv_max_speed, 1e-6),
+        0.0,
+        1.0,
+    ))
+
+    delta_hi_traj, delta_lo_traj = fusion.target.predict_perturbed_deltas(cached_auv, cached_auv_vel)
+    d_hi = _interp_delta(delta_hi_traj, lead_time, cfg.dt)
+    d_lo = _interp_delta(delta_lo_traj, lead_time, cfg.dt)
+    cmd_hi = _quick_guard_command(cached_auv, cached_auv_vel, evidence.target_pos, d_hi, lead_time, latest_auv_residual, cfg)
+    cmd_lo = _quick_guard_command(cached_auv, cached_auv_vel, evidence.target_pos, d_lo, lead_time, latest_auv_residual, cfg)
+    regret_intent = float(np.clip(
+        np.mean(np.linalg.norm(cmd_hi - cmd_lo, axis=1)) / max(cfg.auv_max_speed, 1e-6),
+        0.0,
+        1.0,
+    ))
+
+    est_geom = _estimated_geometry(cached_auv, evidence.target_pos, cfg)
+    form_urg = float(np.clip(
+        max(
+            est_geom["radius_error"] / (2.0 * cfg.radial_tolerance),
+            (est_geom["max_gap"] / ideal_gap(cfg.n_auv) - 1.0) / 0.8,
+        ),
+        0.0,
+        1.0,
+    ))
+    comm_stress = float(np.clip(0.70 * mean_per + 0.25 * mean_aoi, 0.0, 1.0))
+    pos_unc = float(np.clip(math.sqrt(max(float(np.trace(evidence.target_cov)), 0.0)) / 3.5, 0.0, 1.0))
+    bias_urg = float(np.clip(evidence.acoustic_bias_norm / 2.5, 0.0, 1.0))
+    age_urg = float(np.clip(evidence.uav_target_age / 4.0, 0.0, 1.0))
+    n_target = float(np.clip(
+        0.35 * regret_target + 0.25 * pos_unc + 0.20 * max(comm_stress, bias_urg) + 0.12 * age_urg + 0.08 * form_urg,
+        0.05,
+        1.0,
+    ))
+
+    intent_unc = float(np.clip(evidence.intent_innovation / 1.2, 0.0, 1.0))
+    auv_maneuver_est = max(evidence.uav_maneuver_conf, delivered_needs.n_intent)
+    n_intent = float(np.clip(
+        0.40 * regret_intent + 0.30 * intent_unc + 0.30 * auv_maneuver_est,
+        0.05,
+        1.0,
+    ))
+    return replace(
+        delivered_needs,
+        n_target=n_target,
+        n_intent=n_intent,
+        regret_target=regret_target,
+        regret_intent=regret_intent,
     )
 
 
@@ -478,23 +609,39 @@ class TriLoopEnv(LegacyAerialEnv):
         aerial_config: Optional[LegacyAerialConfig] = None,
         seed: int = 0,
         fault_profile: str = "none",
+        evidence_codec: str = DEFAULT_EVIDENCE_CODEC,
     ):
         if fault_profile not in FAULT_PROFILES:
             raise ValueError(f"Unknown fault_profile: {fault_profile}")
+        if evidence_codec not in EVIDENCE_CODECS:
+            raise ValueError(f"Unknown evidence_codec: {evidence_codec!r}")
         self.spec = spec
         self.fault_profile = fault_profile
+        self.evidence_codec = evidence_codec
+        self.evidence_packet_bytes = evidence_packet_bytes(evidence_codec)
+        self._last_evidence_wire: Optional[bytes] = None
+        self._last_needs_wire: Optional[bytes] = None
         self.fusion: Optional[CrossDomainFusionHub] = None
         self.uav_planner: Optional[DecisionValueUAVPlanner] = None
-        self.latest_evidence: Optional[CausalEvidence] = None
-        self.latest_needs = DecisionNeeds(0.5, 0.5, 0.3, 0.0, 0.0, 0.0)
+        self.latest_evidence: Optional[CausalEvidence] = None   # USV-local fused evidence
+        self.held_evidence: Optional[CausalEvidence] = None     # AUV-held evidence via budgeted acoustic downlink
+        self.latest_needs = DecisionNeeds(0.5, 0.5, 0.3, 0.0, 0.0, 0.0, (0.0,) * cfg.n_auv)
+        self.pending_needs = self.latest_needs
         self.latest_auv_residual = np.zeros(2, dtype=np.float64)
+        self.pending_auv_residual = np.zeros(2, dtype=np.float64)
         self.latest_auv_effectiveness = 1.0
+        self.pending_auv_effectiveness = 1.0
         self.latest_sensor_disagreement = 0.0
+        self.pending_sensor_disagreement = 0.0
+        self._last_uplink_success = np.zeros(cfg.n_auv, dtype=bool)
+        self._last_base_per = np.zeros(cfg.n_auv, dtype=np.float64)
         self.uav_pos_known = np.zeros(3, dtype=np.float64)
         self._last_fused_aerial_time = -1.0
         self._last_planned_waypoint: Optional[np.ndarray] = None
         self.need_bytes = 0.0
         self.evidence_bytes = 0.0
+        self.need_deliveries = 0
+        self.evidence_deliveries = 0
         self.slot_budget_ok = True
         super().__init__(cfg, aerial_config=aerial_config, seed=seed)
 
@@ -511,12 +658,22 @@ class TriLoopEnv(LegacyAerialEnv):
         obs = super().reset()
         self.need_bytes = 0.0
         self.evidence_bytes = 0.0
+        self.need_deliveries = 0
+        self.evidence_deliveries = 0
         self.slot_budget_ok = True
         self._last_fused_aerial_time = -1.0
+        self._last_uplink_success = np.zeros(self.cfg.n_auv, dtype=bool)
+        self._last_base_per = np.zeros(self.cfg.n_auv, dtype=np.float64)
+        msg_rng = np.random.default_rng(np.random.SeedSequence([self.seed, 0x4E454544]))
+        self._ev_downlink_draws = msg_rng.random((self.cfg.max_steps, self.cfg.n_auv))
         self.latest_auv_residual = np.zeros(2, dtype=np.float64)
+        self.pending_auv_residual = np.zeros(2, dtype=np.float64)
         self.latest_auv_effectiveness = 1.0
+        self.pending_auv_effectiveness = 1.0
         self.latest_sensor_disagreement = 0.0
-        self.latest_needs = DecisionNeeds(0.5, 0.5, 0.3, 0.0, 0.0, 0.0)
+        self.pending_sensor_disagreement = 0.0
+        self.latest_needs = DecisionNeeds(0.5, 0.5, 0.3, 0.0, 0.0, 0.0, (0.0,) * self.cfg.n_auv)
+        self.pending_needs = self.latest_needs
         self.uav_pos_known = np.array([
             float(self.usv_pos[0]),
             float(self.usv_pos[1]),
@@ -539,6 +696,9 @@ class TriLoopEnv(LegacyAerialEnv):
             auv_effectiveness_est=self.latest_auv_effectiveness,
             sensor_disagreement=self.latest_sensor_disagreement,
         )
+        self.held_evidence = _evidence_packet(
+            self.latest_evidence, self.fusion, self.cached_auv, include_needs=False, codec=self.evidence_codec
+        )
         return obs
 
     def _causal_target_pos(self) -> np.ndarray:
@@ -546,9 +706,8 @@ class TriLoopEnv(LegacyAerialEnv):
             return self.latest_evidence.target_pos
         return self.cached_target
 
-    def _causal_geometry(self) -> Dict[str, float]:
+    def _causal_geometry(self, target: np.ndarray) -> Dict[str, float]:
         c = self.cfg
-        target = self._causal_target_pos()
         rel = self.cached_auv - target[None, :]
         radii = np.linalg.norm(rel, axis=1)
         angles = np.mod(np.arctan2(rel[:, 1], rel[:, 0]), 2.0 * math.pi)
@@ -583,17 +742,22 @@ class TriLoopEnv(LegacyAerialEnv):
     def _escape_risk(self, geom: Dict[str, float]) -> float:
         if self.spec.name == "baseline":
             return super()._escape_risk(geom)
-        target = self._causal_target_pos()
+        return self._estimated_risk(geom, self._causal_target_pos())
+
+    def _estimated_risk(self, geom: Dict[str, float], target: np.ndarray) -> float:
         centroid_offset = float(np.linalg.norm(target - np.mean(self.cached_auv, axis=0)))
         gap_risk = float(np.clip(geom["max_gap"] / (1.8 * ideal_gap(self.cfg.n_auv)), 0.0, 1.5))
         radial_risk = float(np.clip(geom["radius_error"] / (2.0 * self.cfg.radial_tolerance), 0.0, 1.5))
         return float(np.clip(0.45 * gap_risk + 0.35 * radial_risk + 0.20 * centroid_offset / 18.0, 0.0, 1.5))
 
     def causal_control_info(self) -> Dict[str, float]:
-        geom = self._causal_geometry()
+        target = self.cached_target
+        if self.spec.use_state_fusion and self.held_evidence is not None:
+            target = self.held_evidence.target_pos
+        geom = self._causal_geometry(target)
         return {
             **geom,
-            "risk": self._escape_risk(geom),
+            "risk": self._estimated_risk(geom, target),
             "aoi": float(np.mean(self.aoi)),
             "per": float(np.mean(self.per_ema)),
             "control_ratio": float(self.control_ratio),
@@ -700,7 +864,7 @@ class TriLoopEnv(LegacyAerialEnv):
         if self.spec.name == "baseline":
             return super().plan_usv(planner, drift, geom)
 
-        causal_geom = self._causal_geometry()
+        causal_geom = self._causal_geometry(self._causal_target_pos())
         if not self.spec.use_usv_coopt or planner != "full_mpc" or self.latest_evidence is None:
             return super().plan_usv(planner, drift, causal_geom)
 
@@ -1015,6 +1179,7 @@ class TriLoopEnv(LegacyAerialEnv):
         step_packet_attempts = 0
         any_success = False
         noisy_targets = []
+        uplink_success = np.zeros(c.n_auv, dtype=bool)
         self.aoi += c.dt
         if int(np.sum(attempt_budget)) <= 0:
             self.per_ema = 0.90 * self.per_ema + 0.10
@@ -1024,9 +1189,9 @@ class TriLoopEnv(LegacyAerialEnv):
                 self.burst_state[i] = burst_draw < (0.52 + 0.40 * domain.burst_loss)
             else:
                 self.burst_state[i] = burst_draw < 0.08 * domain.burst_loss
+            per = min(0.98, base_per[i] + (0.52 if self.burst_state[i] else 0.0))
             success = False
             for attempt in range(int(attempt_budget[i])):
-                per = min(0.98, base_per[i] + (0.52 if self.burst_state[i] else 0.0))
                 lost = self.channel_draws[self.step_id, i, attempt, 1] < per
                 self.packet_attempts += 1
                 step_packet_attempts += 1
@@ -1035,6 +1200,7 @@ class TriLoopEnv(LegacyAerialEnv):
                 if not lost:
                     success = True
                     break
+            uplink_success[i] = success
             if success:
                 elapsed = max(c.dt, float(self.aoi[i]))
                 fault = self.sensor_fault_draws[self.step_id, i] < domain.sensor_fault
@@ -1079,6 +1245,8 @@ class TriLoopEnv(LegacyAerialEnv):
             self.target_measurement_age = 0
         self.last_control_bytes_step = step_packet_attempts * c.control_packet_bytes
         self.control_bytes += self.last_control_bytes_step
+        self._last_uplink_success = uplink_success
+        self._last_base_per = base_per
 
     def step(
         self,
@@ -1092,41 +1260,78 @@ class TriLoopEnv(LegacyAerialEnv):
             return super().step(command, domain, planner, drift, learning_active)
 
         prev_learning_bytes = self.learning_bytes
-        obs, reward, done, info = super().step(command, domain, planner, drift, learning_active)
+        slot_step = self.step_id
+        obs, reward, done, _ = super().step(command, domain, planner, drift, learning_active)
+        replanned = self.last_usv_plan == slot_step
         now = self.step_id * self.cfg.dt
 
-        # Account for causal acoustic overhead (AUV need uplink + USV evidence downlink)
-        # strictly within the existing total_bandwidth * dt slot budget.
-        extra_need = 0.0
-        extra_ev = 0.0
-        is_replan = (self.step_id % max(self.usv_period, 1)) == 0
-        if is_replan:
-            if self.spec.use_need_feedback:
-                extra_need = 12.0 * self.cfg.n_auv  # 12 B per AUV
-            if (
-                self.spec.use_state_fusion
-                or self.spec.use_intent
-                or self.spec.use_current_prior
-                or self.spec.use_attrib_gate
-            ):
-                extra_ev = 48.0  # 48 B USV evidence broadcast
         slot_cap = self.cfg.total_bandwidth * self.cfg.dt
         spare = max(0.0, slot_cap - self.last_control_bytes_step)
-        actual_extra = min(spare, extra_need + extra_ev)
-        if extra_need + extra_ev > 0.0:
-            ratio = actual_extra / (extra_need + extra_ev)
-            self.need_bytes += extra_need * ratio
-            self.evidence_bytes += extra_ev * ratio
+        actual_extra = 0.0
+
+        # These telemetry fields describe the shared controller. Their epoch is
+        # complete only when the corresponding base uplink arrived from each AUV.
+        if np.all(self._last_uplink_success):
+            self.latest_auv_residual = self.pending_auv_residual.copy()
+            self.latest_auv_effectiveness = float(self.pending_auv_effectiveness)
+            self.latest_sensor_disagreement = float(self.pending_sensor_disagreement)
+
+        needs_delivered_count = 0
+        if self.spec.use_need_feedback:
+            # Encode DecisionNeeds into strict 10-byte wire format (<= 12 B NEED_PACKET_BYTES).
+            need_wire = encode_needs_bytes(
+                self.pending_needs.n_target,
+                self.pending_needs.n_intent,
+                self.pending_needs.n_current,
+                self.pending_needs.regret_target,
+                self.pending_needs.regret_intent,
+                self.pending_needs.regret_current,
+                self.pending_needs.auv_needs,
+            )
+            self._last_needs_wire = need_wire
+            decoded_pending = DecisionNeeds(*decode_needs_bytes(need_wire))
+            delivered_auv_needs = list(self.latest_needs.auv_needs)
+            delivered = 0
+            for i in range(self.cfg.n_auv):
+                if spare < NEED_PACKET_BYTES - 1e-9:
+                    break
+                spare -= NEED_PACKET_BYTES
+                actual_extra += NEED_PACKET_BYTES
+                self.need_bytes += NEED_PACKET_BYTES
+                if self._last_uplink_success[i]:
+                    delivered_auv_needs[i] = decoded_pending.auv_needs[i]
+                    delivered += 1
+            self.need_deliveries += delivered
+            needs_delivered_count = delivered
+            # Partial deliveries update only the sending AUV's priority.
+            aggregate = decoded_pending if delivered == self.cfg.n_auv else self.latest_needs
+            self.latest_needs = replace(aggregate, auv_needs=tuple(delivered_auv_needs))
+
+        needs_evidence_link = (
+            self.spec.use_state_fusion
+            or self.spec.use_intent
+            or self.spec.use_current_prior
+            or self.spec.use_attrib_gate
+        )
+        ev_bytes = float(self.evidence_packet_bytes)
+        ev_budget_ok = needs_evidence_link and spare >= ev_bytes - 1e-9
+        if ev_budget_ok:
+            spare -= ev_bytes
+            actual_extra += ev_bytes
+            self.evidence_bytes += ev_bytes
+
         # Ensure learning_bytes + extra_bytes + control_bytes <= slot_cap.
         step_learning = self.learning_bytes - prev_learning_bytes
-        max_learning = max(0.0, spare - actual_extra)
+        max_learning = max(0.0, spare)
         if step_learning > max_learning:
             self.learning_bytes = prev_learning_bytes + max_learning
             step_learning = max_learning
         if self.last_control_bytes_step + actual_extra + step_learning > slot_cap + 1e-6:
             self.slot_budget_ok = False
+        self.last_control_bytes_step += actual_extra
+        self.control_bytes += actual_extra
 
-        # Consume arrived RF aerial observation strictly causally.
+        # Consume arrived RF aerial observation strictly causally on USV.
         aerial_obs = self.aerial_observation
         aerial_is_new = (
             aerial_obs is not None
@@ -1152,11 +1357,51 @@ class TriLoopEnv(LegacyAerialEnv):
             sensor_disagreement=self.latest_sensor_disagreement,
         )
 
+        # Scheme 1B ("48b"): target/intent sensitivity stays local on the USV after AUV need delivery.
+        if (
+            self.spec.use_need_feedback
+            and self.evidence_codec == "48b"
+            and needs_delivered_count == self.cfg.n_auv
+        ):
+            self.latest_needs = merge_usv_local_needs(
+                self.latest_needs,
+                self.latest_evidence,
+                self.fusion,
+                self.cached_auv,
+                self.cached_auv_vel,
+                self.latest_auv_residual,
+                self.aoi,
+                self.per_ema,
+                self.cfg,
+            )
+
+        # One broadcast of real serialized bytes, independent receptions per physical link.
+        if ev_budget_ok:
+            ev_wire = encode_evidence(
+                self.latest_evidence,
+                self.fusion,
+                self.cached_auv,
+                include_needs=self.spec.use_need_feedback,
+                codec=self.evidence_codec,
+            )
+            self._last_evidence_wire = ev_wire
+            if np.count_nonzero(
+                self._ev_downlink_draws[slot_step] >= self._last_base_per
+            ) >= EVIDENCE_MIN_RECEIVERS:
+                self.held_evidence = decode_evidence(ev_wire, codec=self.evidence_codec)
+                self.evidence_deliveries += 1
+            elif self.held_evidence is not None:
+                self.held_evidence = _advance_stale_evidence(self.held_evidence, self.cfg.dt, self.cfg.arena_size)
+        elif self.held_evidence is not None:
+            self.held_evidence = _advance_stale_evidence(self.held_evidence, self.cfg.dt, self.cfg.arena_size)
+
         if self.spec.use_state_fusion:
+            # USV planning sees USV-local latest_evidence; AUV observation receives delivered held_evidence.
             self.cached_target = self.latest_evidence.target_pos.copy()
             self.cached_target_vel = self.latest_evidence.target_vel.copy()
-            obs["target_pos"] = self.cached_target.astype(np.float32).copy()
-            obs["target_vel"] = self.cached_target_vel.astype(np.float32).copy()
+            if self.held_evidence is not None:
+                obs["target_pos"] = self.held_evidence.target_pos.astype(np.float32).copy()
+                obs["target_vel"] = self.held_evidence.target_vel.astype(np.float32).copy()
 
         return obs, reward, done, self.causal_control_info()
 
@@ -1730,6 +1975,7 @@ def run_triloop_episode(
     device: Optional[str] = None,
     aerial_config: Optional[LegacyAerialConfig] = None,
     fault_profile: str = "none",
+    evidence_codec: str = DEFAULT_EVIDENCE_CODEC,
 ) -> Dict[str, Any]:
     """Run one matched causal tri-domain episode."""
     if method_key not in TRI_METHODS:
@@ -1744,7 +1990,14 @@ def run_triloop_episode(
     else:
         settings = LegacyAerialConfig()
     env_fault = fault_profile if fault_profile in {"air_dual_cascade", "air_water_compound"} else "none"
-    env = TriLoopEnv(cfg, spec=spec, aerial_config=settings, seed=seed, fault_profile=env_fault)
+    env = TriLoopEnv(
+        cfg,
+        spec=spec,
+        aerial_config=settings,
+        seed=seed,
+        fault_profile=env_fault,
+        evidence_codec=evidence_codec,
+    )
     obs = env.reset()
     info = _initial_info(env) if spec.name == "baseline" else env.causal_control_info()
     controller = TriLoopController(
@@ -1777,14 +2030,16 @@ def run_triloop_episode(
         phys_unchanged = is_physically_unchanged(domain)
         true_mean_current = np.mean(env._current(domain), axis=0)
 
-        ev = env.latest_evidence
+        # Controller receives ONLY AUV-held evidence delivered via budgeted acoustic downlink.
+        ev = env.held_evidence
         if spec.name != "baseline" and ev is not None:
             if spec.use_need_feedback:
-                env.latest_needs = compute_auv_decision_needs(obs, ev, env.fusion, controller, cfg)
-                need_T_hist.append(env.latest_needs.n_target)
-                need_I_hist.append(env.latest_needs.n_intent)
-                need_C_hist.append(env.latest_needs.n_current)
-                controller.set_evidence(ev, env.latest_needs)
+                needs_now = compute_auv_decision_needs(obs, ev, controller, cfg)
+                env.pending_needs = needs_now
+                need_T_hist.append(needs_now.n_target)
+                need_I_hist.append(needs_now.n_intent)
+                need_C_hist.append(needs_now.n_current)
+                controller.set_evidence(ev, needs_now)
             else:
                 controller.set_evidence(ev, None)
 
@@ -1804,10 +2059,10 @@ def run_triloop_episode(
         if phys_unchanged:
             unchanged_learning_steps.append(float(controller.learning_active > 0.5))
 
-        # Pass causal AUV telemetry summary to USV hub for next step's kappa/trust update.
-        env.latest_auv_residual = np.mean(controller.residual_ensemble, axis=0).copy()
-        env.latest_auv_effectiveness = float(np.mean(controller.effectiveness_ensemble))
-        env.latest_sensor_disagreement = float(controller.sensor_disagreement_score)
+        # Stage causal AUV telemetry summary for uplink inside env.step().
+        env.pending_auv_residual = np.mean(controller.residual_ensemble, axis=0).copy()
+        env.pending_auv_effectiveness = float(np.mean(controller.effectiveness_ensemble))
+        env.pending_sensor_disagreement = float(controller.sensor_disagreement_score)
 
         next_obs, _, done, next_info = env.step(
             action,
@@ -1816,7 +2071,7 @@ def run_triloop_episode(
             drift=controller.drift_score,
             learning_active=controller.learning_active,
         )
-        controller.feedback(obs, next_obs, action, next_info, next_evidence=env.latest_evidence)
+        controller.feedback(obs, next_obs, action, next_info, next_evidence=env.held_evidence)
         obs, info = next_obs, next_info
         if done:
             break
@@ -1880,6 +2135,10 @@ def run_triloop_episode(
         "unchanged_steps": int(len(unchanged_learning_steps)),
         "need_bytes": float(env.need_bytes),
         "evidence_bytes": float(env.evidence_bytes),
+        "need_deliveries": int(env.need_deliveries),
+        "evidence_deliveries": int(env.evidence_deliveries),
+        "evidence_codec": str(env.evidence_codec),
+        "evidence_packet_bytes": int(env.evidence_packet_bytes),
         "slot_budget_ok": bool(env.slot_budget_ok),
         "mean_need_target": float(np.mean(need_T_hist)) if need_T_hist else float("nan"),
         "mean_need_intent": float(np.mean(need_I_hist)) if need_I_hist else float("nan"),
@@ -1939,15 +2198,10 @@ def build_triloop_report(
     ]
     main_rows: List[Dict[str, Any]] = []
     paired_rows: List[Dict[str, Any]] = []
-    base_df = df[df["tri_method"] == "baseline"]
-
     for group_name, sc_list in group_defs:
         if not sc_list:
             continue
         sub = df[df["scenario"].isin(sc_list)]
-        base_sub = base_df[base_df["scenario"].isin(sc_list)]
-        base_seed = base_sub.groupby("seed")[key_metrics].mean()
-
         for m_name in present_methods:
             m_sub = sub[sub["tri_method"] == m_name]
             m_seed = m_sub.groupby("seed")[key_metrics].mean()
@@ -1958,29 +2212,42 @@ def build_triloop_report(
                 row[f"{metric}_std"] = float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
             main_rows.append(row)
 
-            if m_name == "baseline":
-                continue
-            common_seeds = m_seed.index.intersection(base_seed.index)
-            for metric in key_metrics:
-                diffs = (m_seed.loc[common_seeds, metric] - base_seed.loc[common_seeds, metric]).to_numpy(dtype=np.float64)
-                st = paired_t_summary(diffs)
-                paired_rows.append({
-                    "scope": group_name,
-                    "tri_method": m_name,
-                    "metric": metric,
-                    "baseline_mean": float(base_seed.loc[common_seeds, metric].mean()),
-                    "method_mean": float(m_seed.loc[common_seeds, metric].mean()),
-                    "delta_mean": st["mean"],
-                    "delta_ci_low": st["ci_low"],
-                    "delta_ci_high": st["ci_high"],
-                    "p_value": st["p_value"],
-                    "n_seeds": st["n"],
-                })
+            for reference in (CAUSAL_BASELINE, "baseline"):
+                if m_name == reference or reference not in present_methods:
+                    continue
+                method_seed, base_seed = paired_seed_means(
+                    m_sub, sub[sub["tri_method"] == reference], key_metrics, ("scenario",),
+                )
+                for metric in key_metrics:
+                    diffs = (method_seed[metric] - base_seed[metric]).to_numpy(dtype=np.float64)
+                    st = paired_t_summary(diffs)
+                    if not st["n"]:
+                        continue
+                    paired_rows.append({
+                        "scope": group_name,
+                        "tri_method": m_name,
+                        "reference_method": reference,
+                        "metric": metric,
+                        "baseline_mean": float(base_seed[metric].mean()),
+                        "method_mean": float(method_seed[metric].mean()),
+                        "delta_mean": st["mean"],
+                        "delta_ci_low": st["ci_low"],
+                        "delta_ci_high": st["ci_high"],
+                        "p_value": st["p_value"],
+                        "n_seeds": st["n"],
+                    })
 
     main_table = pd.DataFrame(main_rows)
-    paired_table = pd.DataFrame(paired_rows)
+    paired_table = pd.DataFrame(paired_rows, columns=[
+        "scope", "tri_method", "reference_method", "metric", "baseline_mean", "method_mean",
+        "delta_mean", "delta_ci_low", "delta_ci_high", "p_value", "n_seeds",
+    ])
     main_table.to_csv(output_dir / "main_table.csv", index=False)
     paired_table.to_csv(output_dir / "paired_differences.csv", index=False)
+    causal_pairs = paired_table[paired_table["reference_method"] == CAUSAL_BASELINE]
+    historical_ood = paired_table[
+        (paired_table["reference_method"] == "baseline") & (paired_table["scope"] == "ood_10")
+    ]
 
     # Pairwise scheduling comparison: uav_full_closed_loop vs uav_full_follow & uav_full_track & uav_active_state.
     sched_comparisons: List[Dict[str, Any]] = []
@@ -1989,14 +2256,15 @@ def build_triloop_report(
             if not sc_list:
                 continue
             sub = df[df["scenario"].isin(sc_list)]
-            full_seed = sub[sub["tri_method"] == "uav_full_closed_loop"].groupby("seed")[key_metrics].mean()
+            full = sub[sub["tri_method"] == "uav_full_closed_loop"]
             for comp in ("uav_full_follow", "uav_full_track", "uav_active_state", "uav_follow_state"):
                 if comp not in present_methods:
                     continue
-                comp_seed = sub[sub["tri_method"] == comp].groupby("seed")[key_metrics].mean()
-                common = full_seed.index.intersection(comp_seed.index)
+                full_seed, comp_seed = paired_seed_means(
+                    full, sub[sub["tri_method"] == comp], key_metrics, ("scenario",),
+                )
                 for metric in ("formation_score", "capture_success_medium", "capture_success_strict", "radius_error", "uav_energy", "auv_energy", "uav_detection_rate"):
-                    st = paired_t_summary((full_seed.loc[common, metric] - comp_seed.loc[common, metric]).to_numpy(dtype=np.float64))
+                    st = paired_t_summary((full_seed[metric] - comp_seed[metric]).to_numpy(dtype=np.float64))
                     sched_comparisons.append({
                         "scope": scope_name,
                         "comparison": f"uav_full_closed_loop - {comp}",
@@ -2011,10 +2279,10 @@ def build_triloop_report(
     if not sched_df.empty:
         sched_df.to_csv(output_dir / "closed_loop_comparisons.csv", index=False)
 
-    # Per-scenario deltas vs baseline.
+    # Per-scenario deltas vs the causal baseline.
     per_sc_rows: List[Dict[str, Any]] = []
     for sc in present_scenarios:
-        base_sc = df[(df["scenario"] == sc) & (df["tri_method"] == "baseline")].set_index("seed")
+        base_sc = df[(df["scenario"] == sc) & (df["tri_method"] == CAUSAL_BASELINE)].set_index("seed")
         for m_name in present_methods:
             m_sc = df[(df["scenario"] == sc) & (df["tri_method"] == m_name)].set_index("seed")
             common = m_sc.index.intersection(base_sc.index)
@@ -2025,8 +2293,8 @@ def build_triloop_report(
                 "n_seeds": int(len(common)),
             }
             for metric in ("formation_score", "capture_success_medium", "radius_error", "false_update_rate"):
-                entry[f"{metric}_mean"] = float(m_sc.loc[common, metric].mean())
-                if m_name != "baseline":
+                entry[f"{metric}_mean"] = float(m_sc[metric].mean())
+                if m_name != CAUSAL_BASELINE:
                     st = paired_t_summary((m_sc.loc[common, metric] - base_sc.loc[common, metric]).to_numpy(dtype=np.float64))
                     entry[f"delta_{metric}"] = st["mean"]
                     entry[f"delta_{metric}_ci_low"] = st["ci_low"]
@@ -2039,10 +2307,22 @@ def build_triloop_report(
     per_sc_df = pd.DataFrame(per_sc_rows)
     per_sc_df.to_csv(output_dir / "per_scenario_deltas.csv", index=False)
 
-    _plot_triloop_figures(paired_table, per_sc_df, present_methods, present_scenarios, output_dir, oracle_ood_score_gap, oracle_ood_succ_gap)
+    historical_recovery = {}
+    for metric, gap in (
+        ("formation_score", oracle_ood_score_gap),
+        ("capture_success_medium", oracle_ood_succ_gap),
+    ):
+        if gap and gap > 1e-6:
+            hist_metric = historical_ood[historical_ood["metric"] == metric]
+            historical_recovery[metric] = {
+                row.tri_method: round(100.0 * row.delta_mean / gap, 1)
+                for row in hist_metric.itertuples(index=False)
+            }
+
+    _plot_triloop_figures(causal_pairs, per_sc_df, present_methods, present_scenarios, output_dir)
     _write_triloop_report(
-        df, main_table, paired_table, sched_df, per_sc_df, present_methods, present_scenarios,
-        output_dir, oracle_ood_score_gap, oracle_ood_succ_gap,
+        df, main_table, causal_pairs, sched_df, per_sc_df, present_methods, present_scenarios,
+        output_dir, historical_recovery.get("formation_score", {}),
     )
 
     summary: Dict[str, Any] = {
@@ -2051,21 +2331,21 @@ def build_triloop_report(
         "scenarios": present_scenarios,
         "methods": present_methods,
         "all_slot_budgets_ok": bool(df["slot_budget_ok"].all()),
+        "reference_method": CAUSAL_BASELINE,
         "oracle_ood_score_gap": oracle_ood_score_gap,
         "oracle_ood_succ_gap": oracle_ood_succ_gap,
-        "ood_10_score_deltas": {},
-        "ood_10_success_deltas": {},
+        "oracle_recovery_vs_historical_baseline_pct": historical_recovery,
     }
-    for _, r in paired_table[(paired_table["scope"] == "ood_10") & (paired_table["metric"] == "formation_score")].iterrows():
-        rec = {"mean": float(r["delta_mean"]), "ci_low": float(r["delta_ci_low"]), "ci_high": float(r["delta_ci_high"])}
-        if oracle_ood_score_gap and oracle_ood_score_gap > 1e-6:
-            rec["oracle_recovery_pct"] = round(100.0 * float(r["delta_mean"]) / oracle_ood_score_gap, 1)
-        summary["ood_10_score_deltas"][r["tri_method"]] = rec
-    for _, r in paired_table[(paired_table["scope"] == "ood_10") & (paired_table["metric"] == "capture_success_medium")].iterrows():
-        rec = {"mean": float(r["delta_mean"]), "ci_low": float(r["delta_ci_low"]), "ci_high": float(r["delta_ci_high"])}
-        if oracle_ood_succ_gap and oracle_ood_succ_gap > 1e-6:
-            rec["oracle_recovery_pct"] = round(100.0 * float(r["delta_mean"]) / oracle_ood_succ_gap, 1)
-        summary["ood_10_success_deltas"][r["tri_method"]] = rec
+    for metric, key in (
+        ("formation_score", "ood_10_score_deltas"),
+        ("capture_success_medium", "ood_10_success_deltas"),
+    ):
+        paired_ood = causal_pairs[(causal_pairs["scope"] == "ood_10") & (causal_pairs["metric"] == metric)]
+        summary[key] = {
+            row.tri_method: {"mean": float(row.delta_mean), "ci_low": float(row.delta_ci_low), "ci_high": float(row.delta_ci_high)}
+            for row in paired_ood.itertuples(index=False)
+        }
+
     return summary
 
 
@@ -2075,35 +2355,30 @@ def _plot_triloop_figures(
     methods: Sequence[str],
     scenarios: Sequence[str],
     output_dir: Path,
-    oracle_score_gap: Optional[float],
-    oracle_succ_gap: Optional[float],
 ) -> None:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    non_base = [m for m in methods if m != "baseline"]
+    non_base = [m for m in methods if m in set(paired_table["tri_method"])]
     if not non_base:
         return
 
     fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.9), constrained_layout=True)
     specs = [
-        ("formation_score", "Δ Formation Score (OOD-10)", 1.0, oracle_score_gap),
-        ("capture_success_medium", "Δ Capture Success Medium (OOD-10, pp)", 100.0, oracle_succ_gap * 100.0 if oracle_succ_gap else None),
-        ("radius_error", "Δ Radial Error (OOD-10, m)", 1.0, None),
+        ("formation_score", "Δ Formation Score (OOD-10)", 1.0),
+        ("capture_success_medium", "Δ Capture Success Medium (OOD-10, pp)", 100.0),
+        ("radius_error", "Δ Radial Error (OOD-10, m)", 1.0),
     ]
     x = np.arange(len(non_base))
-    for ax, (metric, title, scale, ref_line) in zip(axes, specs):
+    for ax, (metric, title, scale) in zip(axes, specs):
         sub = paired_table[(paired_table["scope"] == "ood_10") & (paired_table["metric"] == metric)].set_index("tri_method")
-        means = [float(sub.loc[m, "delta_mean"]) * scale if m in sub.index else 0.0 for m in non_base]
+        means = [float(sub.loc[m, "delta_mean"]) * scale if m in sub.index else float("nan") for m in non_base]
         lows = [float(sub.loc[m, "delta_mean"] - sub.loc[m, "delta_ci_low"]) * scale if m in sub.index else 0.0 for m in non_base]
         highs = [float(sub.loc[m, "delta_ci_high"] - sub.loc[m, "delta_mean"]) * scale if m in sub.index else 0.0 for m in non_base]
         colors = ["#1a365d" if m == "uav_full_closed_loop" else "#3182ce" for m in non_base]
         ax.bar(x, means, yerr=[lows, highs], capsize=4, color=colors, alpha=0.88)
         ax.axhline(0.0, color="black", linewidth=0.9, linestyle="--")
-        if ref_line is not None:
-            ax.axhline(ref_line, color="#dd6b20", linewidth=1.3, linestyle=":", label=f"O_all ceiling ({ref_line:+.3f})" if scale == 1.0 else f"O_all ceiling ({ref_line:+.1f} pp)")
-            ax.legend(fontsize=8)
         ax.set_xticks(x)
         ax.set_xticklabels(non_base, rotation=32, ha="right", fontsize=8.5)
         ax.set_title(title, fontsize=10.5)
@@ -2111,16 +2386,16 @@ def _plot_triloop_figures(
     fig.savefig(output_dir / "method_comparison_bars.png", dpi=170)
     plt.close(fig)
 
-    pivot_score = per_sc_df[per_sc_df["tri_method"] != "baseline"].pivot(
+    pivot_score = per_sc_df.pivot(
         index="scenario", columns="tri_method", values="delta_formation_score"
     ).reindex(index=scenarios, columns=non_base)
-    pivot_succ = per_sc_df[per_sc_df["tri_method"] != "baseline"].pivot(
+    pivot_succ = per_sc_df.pivot(
         index="scenario", columns="tri_method", values="delta_capture_success_medium"
     ).reindex(index=scenarios, columns=non_base) * 100.0
 
     fig, axes = plt.subplots(1, 2, figsize=(15.5, 6.8), constrained_layout=True)
     for ax, mat, title, vmax, fmt in (
-        (axes[0], pivot_score.to_numpy(dtype=np.float64), "Δ Formation Score (Method − Baseline)", 0.12, "{:+.3f}"),
+        (axes[0], pivot_score.to_numpy(dtype=np.float64), "Δ Formation Score (Method − baseline_causal)", 0.12, "{:+.3f}"),
         (axes[1], pivot_succ.to_numpy(dtype=np.float64), "Δ Capture Success Medium (pp)", 50.0, "{:+.0f}"),
     ):
         im = ax.imshow(mat, cmap="RdBu", vmin=-vmax, vmax=vmax, aspect="auto")
@@ -2155,8 +2430,7 @@ def _write_triloop_report(
     methods: Sequence[str],
     scenarios: Sequence[str],
     output_dir: Path,
-    oracle_score_gap: Optional[float],
-    oracle_succ_gap: Optional[float],
+    historical_recovery: Dict[str, float],
 ) -> None:
     seeds = sorted(int(s) for s in df["seed"].unique())
     uses_reserved_test = any(0 <= s <= 29 for s in seeds)
@@ -2173,7 +2447,7 @@ def _write_triloop_report(
         f"- {seed_split_note}",
         f"- 方法数：{len(methods)}（共 {len(df)} 回合；所有水声时隙预算合规：`{bool(df['slot_budget_ok'].all())}`）",
         "",
-        "## 1. 主表（按种子配对，95% Student-t CI）",
+        "## 1. 主表（相对 baseline_causal，按种子配对，95% Student-t CI）",
         "",
     ]
 
@@ -2184,23 +2458,22 @@ def _write_triloop_report(
             continue
         lines.append(title)
         lines.append("")
-        lines.append("| 方法 | 任务分数 | Δ任务分数 (95% CI) | 恢复 Oracle% | 中等成功率 | Δ成功率 pp (95% CI) | 严格成功率 | 径向误差 (m) | 误更新率 | UAV 检测率 | UAV 能耗 (J) |")
+        lines.append("| 方法 | 任务分数 | Δ任务分数 (95% CI) | 历史基线口径 Oracle 恢复率 | 中等成功率 | Δ成功率 pp (95% CI) | 严格成功率 | 径向误差 (m) | 误更新率 | UAV 检测率 | UAV 能耗 (J) |")
         lines.append("|---|---:|---|---:|---:|---|---:|---:|---:|---:|---:|")
         for m in methods:
             if m not in sub_main.index:
                 continue
             r = sub_main.loc[m]
-            if m == "baseline":
-                d_score, d_succ, rec_s = "—", "—", "—"
-            else:
-                ps = sub_pair[(sub_pair["tri_method"] == m) & (sub_pair["metric"] == "formation_score")].iloc[0]
-                pc = sub_pair[(sub_pair["tri_method"] == m) & (sub_pair["metric"] == "capture_success_medium")].iloc[0]
+            d_score = d_succ = rec_s = "—"
+            pairs = sub_pair[sub_pair["tri_method"] == m].set_index("metric")
+            if "formation_score" in pairs.index:
+                ps = pairs.loc["formation_score"]
                 d_score = _fmt_ci(ps["delta_mean"], ps["delta_ci_low"], ps["delta_ci_high"], 4, 1.0)
+            if "capture_success_medium" in pairs.index:
+                pc = pairs.loc["capture_success_medium"]
                 d_succ = _fmt_ci(pc["delta_mean"], pc["delta_ci_low"], pc["delta_ci_high"], 1, 100.0)
-                if scope == "ood_10" and oracle_score_gap and oracle_score_gap > 1e-6:
-                    rec_s = f"{100.0 * ps['delta_mean'] / oracle_score_gap:.1f}%"
-                else:
-                    rec_s = "—"
+            if scope == "ood_10" and m in historical_recovery:
+                rec_s = f"{historical_recovery[m]:.1f}%"
             fur = r["false_update_rate_mean"]
             fur_s = f"{fur * 100:.1f}%" if math.isfinite(fur) else "N/A"
             lines.append(
@@ -2226,19 +2499,19 @@ def _write_triloop_report(
             )
         lines.append("")
 
-    non_base = [m for m in methods if m != "baseline"]
-    lines.append("## 3. 分场景任务分数增量（Method − Baseline）")
+    non_base = [m for m in methods if m != CAUSAL_BASELINE]
+    lines.append("## 3. 分场景任务分数增量（Method − baseline_causal）")
     lines.append("")
-    lines.append("| 场景 | Baseline | " + " | ".join(f"`{m}`" for m in non_base) + " |")
+    lines.append("| 场景 | baseline_causal | " + " | ".join(f"`{m}`" for m in non_base) + " |")
     lines.append("|---|---:|" + "---:|" * len(non_base))
     for sc in scenarios:
         sc_df = per_sc_df[per_sc_df["scenario"] == sc].set_index("tri_method")
-        if "baseline" not in sc_df.index:
+        if CAUSAL_BASELINE not in sc_df.index:
             continue
-        b_s = sc_df.loc["baseline", "formation_score_mean"]
+        b_s = sc_df.loc[CAUSAL_BASELINE, "formation_score_mean"]
         cells = []
         for m in non_base:
-            if m in sc_df.index:
+            if m in sc_df.index and pd.notna(sc_df.loc[m, "delta_formation_score"]):
                 val = sc_df.loc[m, "delta_formation_score"]
                 sig = "*" if (sc_df.loc[m, "delta_formation_score_ci_low"] > 0 or sc_df.loc[m, "delta_formation_score_ci_high"] < 0) else ""
                 cells.append(f"{val:+.4f}{sig}")
@@ -2247,17 +2520,17 @@ def _write_triloop_report(
         lines.append(f"| `{sc}` | {b_s:.4f} | " + " | ".join(cells) + " |")
     lines.append("")
 
-    lines.append("## 4. 分场景中等捕获成功率增量（百分点，Method − Baseline）")
+    lines.append("## 4. 分场景中等捕获成功率增量（百分点，Method − baseline_causal）")
     lines.append("")
-    lines.append("| 场景 | Baseline | " + " | ".join(f"`{m}`" for m in non_base) + " |")
+    lines.append("| 场景 | baseline_causal | " + " | ".join(f"`{m}`" for m in non_base) + " |")
     lines.append("|---|---:|" + "---:|" * len(non_base))
     for sc in scenarios:
         sc_df = per_sc_df[per_sc_df["scenario"] == sc].set_index("tri_method")
-        if "baseline" not in sc_df.index:
+        if CAUSAL_BASELINE not in sc_df.index:
             continue
-        b_c = sc_df.loc["baseline", "capture_success_medium_mean"] * 100.0
+        b_c = sc_df.loc[CAUSAL_BASELINE, "capture_success_medium_mean"] * 100.0
         cells = [
-            f"{sc_df.loc[m, 'delta_capture_success_medium'] * 100.0:+.1f}" if m in sc_df.index else "—"
+            f"{sc_df.loc[m, 'delta_capture_success_medium'] * 100.0:+.1f}" if m in sc_df.index and pd.notna(sc_df.loc[m, "delta_capture_success_medium"]) else "—"
             for m in non_base
         ]
         lines.append(f"| `{sc}` | {b_c:.0f}% | " + " | ".join(cells) + " |")
@@ -2282,7 +2555,8 @@ def _write_triloop_report(
     lines.append("")
     lines.append("## 6. 图像产物")
     lines.append("")
-    lines.append("- [方法 OOD-10 对比柱状图（含 O_all 上限参考线）](method_comparison_bars.png)")
-    lines.append("- [14 场景 × 方法热图](scenario_method_heatmap.png)")
+    if not paired_table.empty:
+        lines.append("- [方法 OOD-10 对比柱状图](method_comparison_bars.png)")
+        lines.append("- [场景 × 方法热图](scenario_method_heatmap.png)")
     lines.append("")
     (output_dir / "report_zh.md").write_text("\n".join(lines), encoding="utf-8")

@@ -15,6 +15,11 @@ import pandas as pd
 import torch
 
 from campe.config import SimConfig
+from campe.experiment_guard import (
+    build_shard_metadata,
+    shard_metadata_matches,
+    write_shard_metadata,
+)
 from campe.oracle_diagnosis import (
     ALL_DIAG_SCENARIOS,
     CHANNEL_ORDER,
@@ -105,9 +110,8 @@ def main() -> None:
     parser.add_argument("--worker-output", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    if args.worker_output is not None:
-        _run_worker(args)
-        return
+    if args.report_only and args.worker_output is not None:
+        parser.error("--report-only cannot be combined with --worker-output")
 
     seeds = _parse_seeds(args.seeds)
     if any(0 <= s <= 29 for s in seeds):
@@ -119,6 +123,10 @@ def main() -> None:
         parser.error("seeds must be nonnegative")
     if args.max_steps is not None and args.max_steps < 1:
         parser.error("max-steps must be positive")
+
+    if args.worker_output is not None:
+        _run_worker(args)
+        return
 
     root = args.root.resolve()
     output = create_run_directory(root, "oracle_diagnosis", args.output)
@@ -165,11 +173,36 @@ def main() -> None:
     started = time.perf_counter()
     shard_groups = _partition(seeds, max(1, args.shards))
     shard_csvs = [shard_dir / f"shard_{i:02d}.csv" for i in range(len(shard_groups))]
+    shard_metas = [
+        build_shard_metadata(
+            root,
+            device_name=args.device,
+            precision=args.precision,
+            scope={
+                "seeds": shard_seeds,
+                "scenarios": scenarios,
+                "channels": channels,
+                "max_steps": cfg.max_steps,
+            },
+        )
+        for shard_seeds in shard_groups
+    ]
+
+    def _oracle_shard_valid(csv_p: Path, s_seeds: Sequence[int], s_meta: dict) -> bool:
+        if not csv_p.is_file() or not shard_metadata_matches(csv_p, s_meta):
+            return False
+        try:
+            sdf = pd.read_csv(csv_p, usecols=["seed", "scenario", "channel"])
+        except Exception:
+            return False
+        expected_k = {(int(s), str(sc), str(ch)) for s in s_seeds for sc in scenarios for ch in channels}
+        actual_k = {(int(r.seed), str(r.scenario), str(r.channel)) for r in sdf.itertuples(index=False)}
+        return len(sdf) == len(expected_k) and actual_k == expected_k
 
     if len(shard_groups) == 1 or args.max_parallel <= 1:
-        for i, (shard_seeds, shard_csv) in enumerate(zip(shard_groups, shard_csvs)):
-            if shard_csv.is_file():
-                print(f"[shard {i}] reusing {shard_csv.name}", flush=True)
+        for i, (shard_seeds, shard_csv, shard_meta) in enumerate(zip(shard_groups, shard_csvs, shard_metas)):
+            if _oracle_shard_valid(shard_csv, shard_seeds, shard_meta):
+                print(f"[shard {i}] reusing verified {shard_csv.name}", flush=True)
                 continue
             worker_args = argparse.Namespace(
                 root=root,
@@ -182,20 +215,21 @@ def main() -> None:
                 worker_output=shard_csv,
             )
             _run_worker(worker_args)
+            write_shard_metadata(shard_csv, shard_meta)
     else:
         child_env = os.environ.copy()
         for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
             child_env.setdefault(name, "1")
         pending = [
-            (i, shard_seeds, shard_csv)
-            for i, (shard_seeds, shard_csv) in enumerate(zip(shard_groups, shard_csvs))
-            if not shard_csv.is_file()
+            (i, shard_seeds, shard_csv, shard_meta)
+            for i, (shard_seeds, shard_csv, shard_meta) in enumerate(zip(shard_groups, shard_csvs, shard_metas))
+            if not _oracle_shard_valid(shard_csv, shard_seeds, shard_meta)
         ]
         active = {}
         try:
             while pending or active:
                 while pending and len(active) < args.max_parallel:
-                    i, shard_seeds, shard_csv = pending.pop(0)
+                    i, shard_seeds, shard_csv, shard_meta = pending.pop(0)
                     log_file = (log_dir / f"shard_{i:02d}.log").open("w", encoding="utf-8")
                     cmd = [
                         sys.executable,
@@ -211,16 +245,17 @@ def main() -> None:
                     if args.max_steps is not None:
                         cmd.extend(["--max-steps", str(args.max_steps)])
                     proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, text=True, env=child_env)
-                    active[i] = (proc, log_file, shard_seeds)
+                    active[i] = (proc, log_file, shard_seeds, shard_csv, shard_meta)
                     print(f"[shard:start] {i} seeds={shard_seeds}", flush=True)
                 finished = []
-                for i, (proc, log_file, shard_seeds) in active.items():
+                for i, (proc, log_file, shard_seeds, shard_csv, shard_meta) in active.items():
                     code = proc.poll()
                     if code is None:
                         continue
                     log_file.close()
                     if code != 0:
                         raise RuntimeError(f"Shard {i} failed (exit {code}); inspect {log_dir / f'shard_{i:02d}.log'}")
+                    write_shard_metadata(shard_csv, shard_meta)
                     finished.append(i)
                     print(f"[shard:done] {i} seeds={shard_seeds}", flush=True)
                 for i in finished:
@@ -228,7 +263,7 @@ def main() -> None:
                 if active and not finished:
                     time.sleep(1.0)
         finally:
-            for proc, log_file, _ in active.values():
+            for proc, log_file, *_ in active.values():
                 if proc.poll() is None:
                     proc.terminate()
                     proc.wait()

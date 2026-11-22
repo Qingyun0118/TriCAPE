@@ -15,6 +15,13 @@ import pandas as pd
 import torch
 
 from campe.config import SimConfig
+from campe.experiment_guard import (
+    build_shard_metadata,
+    shard_metadata_matches,
+    verify_freeze_manifest,
+    write_freeze_manifest,
+    write_shard_metadata,
+)
 from campe.legacy_aerial import LegacyAerialConfig
 from campe.oracle_diagnosis import ALL_DIAG_SCENARIOS
 from campe.runtime import (
@@ -99,34 +106,25 @@ def _expected_keys(
 
 
 def _shard_matches(
-    shard_csv: Path, seeds: Sequence[int], scenarios: Sequence[str], methods: Sequence[str]
+    shard_csv: Path,
+    seeds: Sequence[int],
+    scenarios: Sequence[str],
+    methods: Sequence[str],
+    expected_meta: dict,
 ) -> bool:
-    if not shard_csv.is_file():
+    if not shard_csv.is_file() or not shard_metadata_matches(shard_csv, expected_meta):
         return False
     try:
-        sdf = pd.read_csv(shard_csv, usecols=["seed", "scenario", "tri_method"])
+        sdf = pd.read_csv(shard_csv, usecols=["seed", "scenario", "tri_method", "device"])
     except Exception:
+        return False
+    if set(sdf["device"].astype(str).unique()) != {str(expected_meta["device"])}:
         return False
     expected = _expected_keys(seeds, scenarios, methods)
     if len(sdf) != len(expected):
         return False
-    actual = {(int(r.seed), str(r.scenario), str(r.tri_method)) for r in sdf.itertuples(index=False)}
+    actual = {(int(r.seed), str(r.scenario), str(r.tri_method)) for r in sdf[["seed", "scenario", "tri_method"]].itertuples(index=False)}
     return actual == expected
-
-
-def _verify_freeze_manifest(root: Path, device: torch.device, manifest_path: Path) -> None:
-    if not manifest_path.is_file():
-        raise RuntimeError(f"Freeze manifest not found: {manifest_path}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    current = runtime_metadata(root, device)
-    expected_src = manifest.get("source_hashes")
-    expected_ckpt = manifest.get("checkpoint_hashes")
-    if not isinstance(expected_src, dict) or expected_src != current["source_hashes"]:
-        raise RuntimeError(
-            "Source hashes do not match --freeze-manifest; re-freeze after final code changes."
-        )
-    if expected_ckpt is not None and expected_ckpt != current["checkpoint_hashes"]:
-        raise RuntimeError("Checkpoint hashes do not match --freeze-manifest.")
 
 
 def main() -> None:
@@ -150,24 +148,33 @@ def main() -> None:
     parser.add_argument("--worker-output", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
+    if args.report_only and args.worker_output is not None:
+        parser.error("--report-only cannot be combined with --worker-output")
+
     root = args.root.resolve()
+    if args.max_steps is not None and args.max_steps < 1:
+        parser.error("max-steps must be positive")
+    cfg = SimConfig() if args.max_steps is None else replace(SimConfig(), max_steps=args.max_steps)
+    aerial_cfg = replace(LegacyAerialConfig(), fault=args.air_fault)
+    scenarios = list(dict.fromkeys(args.scenarios))
+    methods = list(dict.fromkeys(args.methods))
+    protocol = {"aerial_config": asdict(aerial_cfg), "scenarios": sorted(scenarios), "methods": sorted(methods)}
     if args.write_freeze_manifest is not None:
-        device = resolve_device(args.device)
-        meta = runtime_metadata(root, device)
-        manifest = {
-            "source_hashes": meta["source_hashes"],
-            "checkpoint_hashes": meta["checkpoint_hashes"],
-            "created_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
-        write_json(args.write_freeze_manifest.resolve(), manifest)
+        resolve_device(args.device)
+        write_freeze_manifest(
+            root,
+            args.write_freeze_manifest,
+            device_name=args.device,
+            precision=args.precision,
+            config=cfg,
+            protocol=protocol,
+        )
         print(f"Wrote freeze manifest to {args.write_freeze_manifest.resolve()}", flush=True)
         return
 
     seeds = _parse_seeds(args.seeds)
     if any(s < 0 for s in seeds):
         parser.error("seeds must be nonnegative")
-    if args.max_steps is not None and args.max_steps < 1:
-        parser.error("max-steps must be positive")
     uses_reserved_test = any(0 <= s <= 29 for s in seeds)
     if uses_reserved_test and not args.allow_test_seeds:
         raise RuntimeError(
@@ -179,7 +186,14 @@ def main() -> None:
             raise RuntimeError(
                 "Formal evaluation on reserved test seeds 0-29 requires --freeze-manifest <path>."
             )
-        _verify_freeze_manifest(root, resolve_device(args.device), args.freeze_manifest.resolve())
+        verify_freeze_manifest(
+            root,
+            args.freeze_manifest.resolve(),
+            expected_device=args.device,
+            expected_precision=args.precision,
+            config=cfg,
+            protocol=protocol,
+        )
 
     if args.worker_output is not None:
         _run_worker(args)
@@ -202,10 +216,6 @@ def main() -> None:
     torch.set_float32_matmul_precision(args.precision)
     device = resolve_device(args.device)
     before = frozen_checkpoints(root, ("td3_4auv.pt",))
-    cfg = SimConfig() if args.max_steps is None else replace(SimConfig(), max_steps=args.max_steps)
-    aerial_cfg = replace(LegacyAerialConfig(), fault=args.air_fault)
-    scenarios = list(dict.fromkeys(args.scenarios))
-    methods = list(dict.fromkeys(args.methods))
 
     metadata = json.loads(json.dumps({
         "runtime": runtime_metadata(root, device),
@@ -231,10 +241,26 @@ def main() -> None:
     started = time.perf_counter()
     shard_groups = _partition(seeds, max(1, args.shards))
     shard_csvs = [shard_dir / f"shard_{i:02d}.csv" for i in range(len(shard_groups))]
+    shard_metas = [
+        build_shard_metadata(
+            root,
+            device_name=args.device,
+            precision=args.precision,
+            config=cfg,
+            scope={
+                "seeds": shard_seeds,
+                "scenarios": scenarios,
+                "methods": methods,
+                "air_fault": args.air_fault,
+                "max_steps": cfg.max_steps,
+            },
+        )
+        for shard_seeds in shard_groups
+    ]
 
     if len(shard_groups) == 1 or args.max_parallel <= 1:
-        for i, (shard_seeds, shard_csv) in enumerate(zip(shard_groups, shard_csvs)):
-            if _shard_matches(shard_csv, shard_seeds, scenarios, methods):
+        for i, (shard_seeds, shard_csv, shard_meta) in enumerate(zip(shard_groups, shard_csvs, shard_metas)):
+            if _shard_matches(shard_csv, shard_seeds, scenarios, methods, shard_meta):
                 print(f"[shard {i}] reusing verified {shard_csv.name}", flush=True)
                 continue
             worker_args = argparse.Namespace(
@@ -249,20 +275,21 @@ def main() -> None:
                 worker_output=shard_csv,
             )
             _run_worker(worker_args)
+            write_shard_metadata(shard_csv, shard_meta)
     else:
         child_env = os.environ.copy()
         for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
             child_env.setdefault(name, "1")
         pending = [
-            (i, shard_seeds, shard_csv)
-            for i, (shard_seeds, shard_csv) in enumerate(zip(shard_groups, shard_csvs))
-            if not _shard_matches(shard_csv, shard_seeds, scenarios, methods)
+            (i, shard_seeds, shard_csv, shard_meta)
+            for i, (shard_seeds, shard_csv, shard_meta) in enumerate(zip(shard_groups, shard_csvs, shard_metas))
+            if not _shard_matches(shard_csv, shard_seeds, scenarios, methods, shard_meta)
         ]
         active = {}
         try:
             while pending or active:
                 while pending and len(active) < args.max_parallel:
-                    i, shard_seeds, shard_csv = pending.pop(0)
+                    i, shard_seeds, shard_csv, shard_meta = pending.pop(0)
                     log_file = (log_dir / f"shard_{i:02d}.log").open("w", encoding="utf-8")
                     cmd = [
                         sys.executable,
@@ -283,16 +310,17 @@ def main() -> None:
                     if args.max_steps is not None:
                         cmd.extend(["--max-steps", str(args.max_steps)])
                     proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, text=True, env=child_env)
-                    active[i] = (proc, log_file, shard_seeds)
+                    active[i] = (proc, log_file, shard_seeds, shard_csv, shard_meta)
                     print(f"[shard:start] {i} seeds={shard_seeds}", flush=True)
                 finished = []
-                for i, (proc, log_file, shard_seeds) in active.items():
+                for i, (proc, log_file, shard_seeds, shard_csv, shard_meta) in active.items():
                     code = proc.poll()
                     if code is None:
                         continue
                     log_file.close()
                     if code != 0:
                         raise RuntimeError(f"Shard {i} failed (exit {code}); inspect {log_dir / f'shard_{i:02d}.log'}")
+                    write_shard_metadata(shard_csv, shard_meta)
                     finished.append(i)
                     print(f"[shard:done] {i} seeds={shard_seeds}", flush=True)
                 for i in finished:
@@ -300,7 +328,7 @@ def main() -> None:
                 if active and not finished:
                     time.sleep(1.0)
         finally:
-            for proc, log_file, _ in active.values():
+            for proc, log_file, *_ in active.values():
                 if proc.poll() is None:
                     proc.terminate()
                     proc.wait()
@@ -316,6 +344,8 @@ def main() -> None:
         missing = len(expected - actual_keys)
         extra = len(actual_keys - expected)
         raise RuntimeError(f"Shard merge key mismatch: missing={missing}, extra={extra}, duplicates={len(df) - len(actual_keys)}")
+    if set(df["device"].astype(str).unique()) != {args.device}:
+        raise RuntimeError(f"Device mismatch on merge: got {df['device'].unique().tolist()}, expected [{args.device!r}]")
     df.to_csv(output / "metrics.csv", index=False)
 
     after = frozen_checkpoints(root, ("td3_4auv.pt",))

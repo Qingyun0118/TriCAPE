@@ -15,7 +15,7 @@ Combines:
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import combinations
 import math
 from pathlib import Path
@@ -26,6 +26,15 @@ import numpy as np
 import pandas as pd
 
 from .config import DomainConfig, SimConfig, ideal_gap
+from .evidence_codec import (
+    DEFAULT_EVIDENCE_CODEC,
+    EVIDENCE_CODECS,
+    decode_evidence,
+    decode_needs_bytes,
+    encode_evidence,
+    encode_needs_bytes,
+    evidence_packet_bytes,
+)
 from .experiment import _capture_profiles, _domain_for, checkpoint_path
 from .policy import AdaptiveController
 from .topology_environment import TopologyConfig, TopologyEnv
@@ -34,11 +43,17 @@ from .topology_policy import EDGES, STAR_EDGES, FixedTopology, HeuristicTopology
 from .topology_report import analyze_episode
 from .tridomain_fusion import CausalEvidence, CrossDomainFusionHub
 from .tridomain_loop import (
+    EVIDENCE_MIN_RECEIVERS,
+    EVIDENCE_PACKET_BYTES,
+    NEED_PACKET_BYTES,
     TRI_METHODS,
     DecisionNeeds,
     DecisionValueUAVPlanner,
     TriLoopController,
+    _advance_stale_evidence,
+    _evidence_packet,
     compute_auv_decision_needs,
+    merge_usv_local_needs,
 )
 
 
@@ -306,8 +321,15 @@ class TriDomainTopologyEnv(TopologyEnv):
         seed: int = 0,
         settings: Optional[TopologyConfig] = None,
         record: bool = True,
+        evidence_codec: str = DEFAULT_EVIDENCE_CODEC,
     ):
+        if evidence_codec not in EVIDENCE_CODECS:
+            raise ValueError(f"Unknown evidence_codec: {evidence_codec!r}")
         self.topo_spec = spec
+        self.evidence_codec = evidence_codec
+        self.evidence_packet_bytes = evidence_packet_bytes(evidence_codec)
+        self._air_motion_ok = True
+        self._needs_epoch_updated = False
         self.fusion: Optional[CrossDomainFusionHub] = None
         self.uav_planner: Optional[DecisionValueUAVPlanner] = None
         self.latest_evidence: Optional[CausalEvidence] = None
@@ -331,8 +353,29 @@ class TriDomainTopologyEnv(TopologyEnv):
         )
 
     def reset(self):
+        self.held_evidence: Optional[CausalEvidence] = None
         obs = super().reset()
+        self._air_motion_ok = True
+        self._needs_epoch_updated = False
+        orig_advance = self.uav.advance
+        uav_cfg = self.settings.aerial
+
+        def _checked_advance(dt: float, *args, **kwargs):
+            before = self.uav.vel.copy()
+            result = orig_advance(dt, *args, **kwargs)
+            self._air_motion_ok &= bool(
+                uav_cfg.min_altitude - 1e-9 <= self.uav.pos[2] <= uav_cfg.max_altitude + 1e-9
+                and float(np.linalg.norm(self.uav.vel)) <= uav_cfg.speed + 1e-9
+                and float(np.linalg.norm(self.uav.vel - before)) <= uav_cfg.accel * dt + 1e-9
+            )
+            return result
+
+        self.uav.advance = _checked_advance
+        self._evidence_receipts: Dict[float, set[int]] = {}
+        self._last_cross_domain_uplink = -1.0
+        self.pending_telemetry = (np.zeros(2, dtype=np.float64), 1.0, 0.0)
         self.latest_needs = DecisionNeeds(0.5, 0.5, 0.3, 0.0, 0.0, 0.0)
+        self.pending_needs = self.latest_needs
         self.latest_auv_residual = np.zeros(2, dtype=np.float64)
         self.latest_auv_effectiveness = 1.0
         self.latest_sensor_disagreement = 0.0
@@ -361,7 +404,21 @@ class TriDomainTopologyEnv(TopologyEnv):
                 auv_effectiveness_est=self.latest_auv_effectiveness,
                 sensor_disagreement=self.latest_sensor_disagreement,
             )
+            self.held_evidence = _evidence_packet(
+                self.latest_evidence, self.fusion, self.cached_auv, include_needs=False, codec=self.evidence_codec
+            )
         return obs
+
+    def observe(self, domain):
+        obs = super().observe(domain)
+        if self.held_evidence is not None:
+            obs["target_pos"] = self.held_evidence.target_pos.astype(np.float32)
+            obs["target_vel"] = self.held_evidence.target_vel.astype(np.float32)
+        return obs
+
+    def control_info(self):
+        target = None if self.held_evidence is None else self.held_evidence.target_pos
+        return super().control_info(target)
 
     def policy_state(self):
         state = super().policy_state()
@@ -373,14 +430,41 @@ class TriDomainTopologyEnv(TopologyEnv):
         return state
 
     def _consume(self, delivery):
-        if self.topo_spec.use_triloop and delivery["kind"] == "uplink":
-            i = int(delivery["source"]) - 1
-            sampled = float(delivery["sampled_at"])
-            if sampled > self._source_received[i]:
-                self._step_acoustic_targets.append(
-                    (sampled, np.asarray(delivery["payload"]["target"], dtype=np.float64))
-                )
+        if not self.topo_spec.use_triloop:
+            super()._consume(delivery)
+            return
+        sampled = float(delivery["sampled_at"])
+        if delivery["kind"] == "cross_domain_evidence":
+            if sampled <= self.held_evidence.time_s:
+                return
+            receipts = self._evidence_receipts.setdefault(sampled, set())
+            receipts.add(int(delivery["destination"]))
+            if len(receipts) >= EVIDENCE_MIN_RECEIVERS:
+                raw_payload = delivery["payload"]
+                self.held_evidence = decode_evidence(raw_payload, codec=self.evidence_codec)
+                self._evidence_receipts = {t: nodes for t, nodes in self._evidence_receipts.items() if t > sampled}
+            return
+        if delivery["kind"] != "uplink":
+            super()._consume(delivery)
+            return
+
+        i = int(delivery["source"]) - 1
+        if sampled <= self._source_received[i]:
+            return
+        payload = delivery["payload"]
+        self._step_acoustic_targets.append((sampled, np.asarray(payload["target"], dtype=np.float64)))
         super()._consume(delivery)
+        priorities = list(self.latest_needs.auv_needs)
+        priorities[i] = float(payload["decision_need_u8"]) / 255.0
+        aggregate = self.latest_needs
+        epoch = self.telemetry_epochs.get(sampled, {})
+        if len(epoch) == self.cfg.n_auv and sampled > self._last_cross_domain_uplink:
+            needs_wire, telemetry = epoch[0]["cross_domain_summary"]
+            aggregate = DecisionNeeds(*decode_needs_bytes(needs_wire))
+            self.latest_auv_residual, self.latest_auv_effectiveness, self.latest_sensor_disagreement = telemetry
+            self._last_cross_domain_uplink = sampled
+            self._needs_epoch_updated = True
+        self.latest_needs = replace(aggregate, auv_needs=tuple(priorities))
 
     def _prepare(self, command, domain, learning_active):
         if not self.topo_spec.use_triloop:
@@ -414,6 +498,7 @@ class TriDomainTopologyEnv(TopologyEnv):
             self._management_tick = tick
 
             # 3D anti-chatter decision-value UAV planning strictly from causal USV state.
+            link_stress = self._topo_link_stress(now) if self.topo_spec.use_usv_coopt else 0.0
             raw_wp = self.uav_planner.plan(
                 self.topo_spec.uav_mode,
                 evidence=self.latest_evidence,
@@ -422,6 +507,7 @@ class TriDomainTopologyEnv(TopologyEnv):
                 uav_pos_known=self.uav_pos_known,
                 needs=self.latest_needs,
                 coopt=self.topo_spec.use_usv_coopt,
+                link_stress=link_stress,
             )
             if self.topo_spec.uav_mode == "decision_value" and self._last_planned_waypoint is not None:
                 prev_wp = self._last_planned_waypoint
@@ -464,6 +550,15 @@ class TriDomainTopologyEnv(TopologyEnv):
             )
 
         # Same exact multi-hop acoustic traffic protocol (512 B uplink, 64 B command, 2048 B adaptation).
+        needs_wire = encode_needs_bytes(
+            self.pending_needs.n_target,
+            self.pending_needs.n_intent,
+            self.pending_needs.n_current,
+            self.pending_needs.regret_target,
+            self.pending_needs.regret_intent,
+            self.pending_needs.regret_current,
+            self.pending_needs.auv_needs,
+        )
         for i in range(4):
             payload = {
                 "position": self.auv_pos[i] + domain.localization_noise * self.sensor_auv_noise[self.step_id, i],
@@ -471,13 +566,30 @@ class TriDomainTopologyEnv(TopologyEnv):
                 "target": self.target_pos + domain.localization_noise * self.sensor_target_noise[self.step_id, i],
                 "target_cov": np.eye(2) * 0.25 ** 2,
                 "executed_command": self.prev_cmd[i].copy(),
+                "decision_need_u8": int(needs_wire[6 + i]),
             }
+            if i == 0:
+                payload["cross_domain_summary"] = (needs_wire, self.pending_telemetry)
             self.source_updates += 2
-            self.network.send("uplink", i + 1, 0, payload, now, now, self._step_snapshot, 512)
+            self.network.send("uplink", i + 1, 0, payload, now, now, self._step_snapshot, 512 + NEED_PACKET_BYTES)
             self.network.send(
                 "command", 0, i + 1, {"velocity": np.asarray(command[i]).copy()},
                 now, now, self._step_snapshot, 64,
             )
+        if self.latest_evidence is not None:
+            ev_wire = encode_evidence(
+                self.latest_evidence,
+                self.fusion,
+                self.cached_auv,
+                include_needs=True,
+                codec=self.evidence_codec,
+            )
+            # Queue compact binary evidence bytes before bulky adaptation packets; multihop relays charge full airtime.
+            for destination in range(1, self.cfg.n_auv + 1):
+                self.network.send(
+                    "cross_domain_evidence", 0, destination, ev_wire,
+                    self.latest_evidence.time_s, now, self._step_snapshot, self.evidence_packet_bytes,
+                )
         if learning_active:
             self.network.send(
                 "adaptation", 1 + self.step_id % 4, 0, {"active": float(learning_active)},
@@ -485,10 +597,15 @@ class TriDomainTopologyEnv(TopologyEnv):
             )
 
     def _communicate(self, domain):
-        super()._communicate(domain)
         if not self.topo_spec.use_triloop or self.fusion is None:
+            super()._communicate(domain)
             return
-        end = (self.step_id + 1) * self.cfg.dt
+        start = self.step_id * self.cfg.dt
+        end = start + self.cfg.dt
+        before = self.held_evidence
+        super()._communicate(domain)
+        age_step = self.cfg.dt if self.held_evidence is before else max(0.0, end - self.held_evidence.time_s)
+        self.held_evidence = _advance_stale_evidence(self.held_evidence, age_step, self.cfg.arena_size)
         aerial_obs = self.aerial_observation
         aerial_is_new = False
         if aerial_obs is not None and float(aerial_obs["time"]) > self._last_fused_aerial_time + 1e-9:
@@ -520,9 +637,36 @@ class TriDomainTopologyEnv(TopologyEnv):
             sensor_disagreement=self.latest_sensor_disagreement,
             acoustic_measurements=acoustic_measurements if acoustic_measurements else None,
         )
-        # Expose causal multi-channel target state to CAMPE & telemetry.
+        # The fused state is local to the USV until an evidence delivery succeeds.
         self.cached_target = self.latest_evidence.target_pos.copy()
         self.cached_target_vel = self.latest_evidence.target_vel.copy()
+        if self.evidence_codec == "48b" and self._needs_epoch_updated:
+            self.latest_needs = merge_usv_local_needs(
+                self.latest_needs,
+                self.latest_evidence,
+                self.fusion,
+                self.cached_auv,
+                self.cached_auv_vel,
+                self.latest_auv_residual,
+                self.aoi,
+                self.per_ema,
+                self.cfg,
+            )
+            self._needs_epoch_updated = False
+
+    def _topo_link_stress(self, now: float) -> float:
+        received = self.network.received_state(now)
+        star_succ = np.array(
+            [received["edge_success"][_EDGE_TO_IDX[(0, i + 1)]] for i in range(4)],
+            dtype=np.float64,
+        )
+        mean_aoi = float(np.mean(self.aoi))
+        mean_per = float(np.mean(self.per_ema))
+        return max(
+            float(np.clip((mean_per - 0.25) / 0.30, 0.0, 1.0)),
+            float(np.clip((mean_aoi - 1.20) / 2.50, 0.0, 1.0)),
+            float(np.clip((0.75 - float(np.min(star_succ))) / 0.45, 0.0, 1.0)),
+        )
 
     def plan_usv(self, planner, drift, geom):
         if not self.topo_spec.use_usv_coopt or not self.topo_spec.use_triloop or self.latest_evidence is None:
@@ -534,13 +678,7 @@ class TriDomainTopologyEnv(TopologyEnv):
         now = self.step_id * self.cfg.dt
         received = self.network.received_state(now)
         star_succ = np.array([received["edge_success"][_EDGE_TO_IDX[(0, i + 1)]] for i in range(4)], dtype=np.float64)
-        mean_aoi = float(np.mean(self.aoi))
-        mean_per = float(np.mean(self.per_ema))
-        stress = max(
-            float(np.clip((mean_per - 0.25) / 0.30, 0.0, 1.0)),
-            float(np.clip((mean_aoi - 1.20) / 2.50, 0.0, 1.0)),
-            float(np.clip((0.75 - float(np.min(star_succ))) / 0.45, 0.0, 1.0)),
-        )
+        stress = self._topo_link_stress(now)
         if stress <= 0.05:
             return super().plan_usv(planner, drift, geom)
 
@@ -597,6 +735,7 @@ def run_tridomain_topology_episode(
     device: str = "cpu",
     learning_checkpoint: Optional[Path] = None,
     record: bool = True,
+    evidence_codec: str = DEFAULT_EVIDENCE_CODEC,
 ) -> Dict[str, Any]:
     """Run one matched multi-hop topology + tri-domain episode."""
     if method_key not in TRI_TOPO_METHODS:
@@ -625,6 +764,7 @@ def run_tridomain_topology_episode(
         seed=seed,
         settings=TopologyConfig(visual_fusion=True),
         record=record,
+        evidence_codec=evidence_codec,
     )
     if spec.use_triloop:
         tri_spec = TRI_METHODS["uav_tridomain_coopt" if spec.use_usv_coopt else "uav_full_closed_loop"]
@@ -652,15 +792,17 @@ def run_tridomain_topology_episode(
 
     while env.step_id < cfg.max_steps:
         domain = DomainConfig() if scenario == "source" else _domain_for(scenario, env.step_id, cfg.max_steps, 1.0)
-        if spec.use_triloop and env.latest_evidence is not None:
-            env.latest_needs = compute_auv_decision_needs(obs, env.latest_evidence, env.fusion, controller, cfg)
-            controller.set_evidence(env.latest_evidence, env.latest_needs)
+        if spec.use_triloop:
+            env.pending_needs = compute_auv_decision_needs(obs, env.held_evidence, controller, cfg)
+            controller.set_evidence(env.held_evidence, env.pending_needs)
 
         action = controller.act(obs, info)
         if spec.use_triloop:
-            env.latest_auv_residual = np.mean(controller.residual_ensemble, axis=0).copy()
-            env.latest_auv_effectiveness = float(np.mean(controller.effectiveness_ensemble))
-            env.latest_sensor_disagreement = float(controller.sensor_disagreement_score)
+            env.pending_telemetry = (
+                np.mean(controller.residual_ensemble, axis=0),
+                float(np.mean(controller.effectiveness_ensemble)),
+                float(controller.sensor_disagreement_score),
+            )
 
         nxt, _, done, next_info = env.step(
             action,
@@ -672,13 +814,18 @@ def run_tridomain_topology_episode(
         transition = env.feedback_transition(nxt)
         if transition is not None:
             if spec.use_triloop:
-                controller.feedback(*transition, next_info, next_evidence=env.latest_evidence)
+                controller.feedback(*transition, next_info, next_evidence=env.held_evidence)
             else:
                 controller.feedback(*transition, next_info)
         obs, info = nxt, next_info
         if done:
             break
 
+    rf_consumed = [e for e in env.rf_queue.events if e["event"] == "consume"]
+    rf_causality_ok = all(
+        e["sampled_at"] <= e["sent_at"] <= e["arrived_at"] <= e["consumed_at"] + 1e-9
+        for e in rf_consumed
+    )
     metrics: Dict[str, Any] = {
         **env.summary(),
         **_capture_profiles(env, scenario),
@@ -686,6 +833,8 @@ def run_tridomain_topology_episode(
         "topo_kind": spec.topo_kind,
         "use_triloop": spec.use_triloop,
         "use_usv_coopt": spec.use_usv_coopt,
+        "evidence_codec": str(env.evidence_codec),
+        "evidence_packet_bytes": int(env.evidence_packet_bytes),
         "scenario": scenario,
         "fault_family": fault.family,
         "level": fault.level,
@@ -702,6 +851,8 @@ def run_tridomain_topology_episode(
         "rf_budget_ok": bool(
             all(v <= env.settings.radio.bandwidth * cfg.dt + 1e-9 for v in env.radio.slot_bytes.values())
         ),
+        "rf_causality_ok": bool(rf_causality_ok),
+        "aerial_motion_constraints_ok": bool(env._air_motion_ok),
         "acoustic_budget_ok": bool(
             all(sum(v.values()) <= cfg.total_bandwidth * cfg.dt + 1e-8 for v in env.network.slot_bytes.values())
         ),
