@@ -218,39 +218,26 @@ class UngatedTriLoopEnv(TriLoopEnv):
 
 
 class UngatedTriLoopController(TriLoopController):
-    """TriLoopController with UAV information injected WITHOUT reliability/health/calm gating."""
+    """Fair ungated ablation: identical TriCAPE control/beta/shift-boost formulas,
+    with ONLY reliability, actuator-health, trust, freshness, and calm-period gates disabled."""
 
     def _apply_soft_current_prior(self, evidence: Optional[CausalEvidence]) -> None:
         if not self.spec.use_current_prior or evidence is None:
             self.last_current_beta = 0.0
             return
-        # Disable thruster-health gate (g_healthy=1), trust gate, and freshness gate:
-        # directly overwrite/blend residual ensemble with raw UAV surface current.
+        # Disable actuator-health gate (g_healthy=1), trust gate, and freshness gate,
+        # while keeping the EXACT same raw_beta formula as TriLoopController (no artificial floor/boost).
         res_mean = np.mean(self.residual_ensemble, axis=0)
         diff_cur = float(np.linalg.norm(evidence.current_est - res_mean))
-        beta = float(np.clip(0.35 + 0.45 * np.clip((diff_cur - 0.08) / 0.60, 0.0, 1.0), 0.35, 0.80))
+        beta = float(np.clip(0.18 + 0.50 * np.clip((diff_cur - 0.15) / 0.75, 0.0, 1.0), 0.0, 0.65))
         self.last_current_beta = beta
-        self.residual_ensemble = (1.0 - beta) * self.residual_ensemble + beta * evidence.current_est[None, :]
+        if beta > 1e-4:
+            self.residual_ensemble = (1.0 - beta) * self.residual_ensemble + beta * evidence.current_est[None, :]
 
-    def _compute_causal_attrib_gate(self, obs: Dict[str, np.ndarray]) -> Tuple[float, float]:
-        ev = self.evidence
-        if ev is None:
-            return 1.0, 1.0
-        # Disable calm-period suppression and reliability scaling:
-        # always aggressively boost adaptation from raw UAV shift / target activity.
-        raw_signal = max(ev.uav_phys_shift, ev.uav_recent_shift, ev.uav_maneuver_conf, 0.25)
-        gate = float(np.clip(1.0 + 1.35 * raw_signal, 1.0, 2.50))
-        return gate, gate
-
-    def act(self, obs: Dict[str, np.ndarray], info: Dict[str, float]) -> np.ndarray:
-        action = AdaptiveController.act(self, obs, info)
-        if self.evidence is not None:
-            ev = self.evidence
-            # Ungated: never suppress update_weight in calm periods; boost whenever any UAV cue is present.
-            raw_signal = max(ev.uav_recent_shift, ev.uav_phys_shift, ev.uav_maneuver_conf, 0.20)
-            self.update_weight = float(min(0.95, max(self.update_weight, 0.22) * (1.0 + 0.55 * raw_signal)))
-            self.learning_active = float(self.update_weight > 0.12)
-        return action
+    # _compute_causal_attrib_gate() and act() are inherited directly from TriLoopController:
+    # because UngatedFusionHub sets uav_calm_conf=0.0 and acoustic_bias_norm=0.0, calm-period
+    # suppression and acoustic-bias gating are cleanly disabled while the positive shift-boost
+    # branches remain identical to TriCAPE (zero artificial floors or extra gain multipliers).
 
 
 # ---------------------------------------------------------------------------

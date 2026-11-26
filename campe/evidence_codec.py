@@ -296,29 +296,51 @@ def encode_needs_bytes(
     regret_intent: float,
     regret_current: float,
     auv_needs: Sequence[float],
+    *,
+    n_auv: Optional[int] = None,
 ) -> bytes:
-    """Pack DecisionNeeds scalars into 10 bytes (<= 12 B NEED_PACKET_BYTES)."""
-    auv4 = [float(auv_needs[i]) if i < len(auv_needs) else 0.0 for i in range(4)]
+    """Pack DecisionNeeds scalars into (6 + n_auv) bytes (<= 12 B NEED_PACKET_BYTES).
+
+    Defaults to ``n_auv=4`` (10 B wire, bit-for-bit identical to the legacy fixed
+    4-AUV format) and supports variable team sizes ``1 <= n_auv <= 6``.
+    """
+    k = 4 if n_auv is None else int(n_auv)
+    if k < 1 or 6 + k > NEED_PACKET_BYTES:
+        raise ValueError(
+            f"Unsupported n_auv={k} for {NEED_PACKET_BYTES} B need packet "
+            f"(must satisfy 1 <= n_auv <= {NEED_PACKET_BYTES - 6})"
+        )
+    auv_vals = [float(auv_needs[i]) if i < len(auv_needs) else 0.0 for i in range(k)]
     wire = struct.pack(
-        _NEEDS_FMT,
+        f"!{6 + k}B",
         _q_u8(n_target, 1.0),
         _q_u8(n_intent, 1.0),
         _q_u8(n_current, 1.0),
         _q_u8(regret_target, 1.0),
         _q_u8(regret_intent, 1.0),
         _q_u8(regret_current, 1.0),
-        *(_q_u8(v, 1.0) for v in auv4),
+        *(_q_u8(v, 1.0) for v in auv_vals),
     )
     if len(wire) > NEED_PACKET_BYTES:
         raise AssertionError(f"Encoded needs ({len(wire)} B) exceeds NEED_PACKET_BYTES ({NEED_PACKET_BYTES} B)")
     return wire
 
 
-def decode_needs_bytes(wire: bytes) -> Tuple[float, float, float, float, float, float, Tuple[float, ...]]:
-    """Unpack 10-byte wire DecisionNeeds payload."""
+def decode_needs_bytes(
+    wire: bytes,
+    *,
+    n_auv: Optional[int] = None,
+) -> Tuple[float, float, float, float, float, float, Tuple[float, ...]]:
+    """Unpack a (6 + n_auv)-byte wire DecisionNeeds payload (defaults to inferring n_auv from len(wire))."""
     if not isinstance(wire, (bytes, bytearray)):
         raise TypeError(f"Expected raw bytes needs payload, got {type(wire).__name__}")
-    vals = struct.unpack(_NEEDS_FMT, wire)
+    k = (len(wire) - 6) if n_auv is None else int(n_auv)
+    if k < 1 or 6 + k > NEED_PACKET_BYTES or len(wire) != 6 + k:
+        raise ValueError(
+            f"Invalid needs wire length {len(wire)} B for n_auv={n_auv!r} "
+            f"(expected 7..{NEED_PACKET_BYTES} B)"
+        )
+    vals = struct.unpack(f"!{6 + k}B", wire)
     return (
         _dq_u8(vals[0], 1.0),
         _dq_u8(vals[1], 1.0),
@@ -326,5 +348,5 @@ def decode_needs_bytes(wire: bytes) -> Tuple[float, float, float, float, float, 
         _dq_u8(vals[3], 1.0),
         _dq_u8(vals[4], 1.0),
         _dq_u8(vals[5], 1.0),
-        tuple(_dq_u8(v, 1.0) for v in vals[6:10]),
+        tuple(_dq_u8(v, 1.0) for v in vals[6 : 6 + k]),
     )

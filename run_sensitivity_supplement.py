@@ -33,9 +33,9 @@ from campe.evidence_codec import (
     DEFAULT_EVIDENCE_CODEC,
     NEED_PACKET_BYTES,
     decode_evidence,
+    decode_needs_bytes,
     encode_evidence,
-    _q_u8,
-    _dq_u8,
+    encode_needs_bytes,
 )
 from campe.experiment import (
     _capture_profiles,
@@ -85,32 +85,21 @@ SENS_CONFIGS: Tuple[Tuple[str, int, float, float, float], ...] = (
 
 
 def _encode_needs_var(needs: DecisionNeeds, n_auv: int) -> bytes:
-    """Variable-team-size fixed-point needs codec: (6 + n_auv) B <= 12 B for n_auv <= 6."""
-    vals = [
-        _q_u8(needs.n_target, 1.0),
-        _q_u8(needs.n_intent, 1.0),
-        _q_u8(needs.n_current, 1.0),
-        _q_u8(needs.regret_target, 1.0),
-        _q_u8(needs.regret_intent, 1.0),
-        _q_u8(needs.regret_current, 1.0),
-    ] + [_q_u8(needs.auv_needs[i] if i < len(needs.auv_needs) else 0.0, 1.0) for i in range(n_auv)]
-    wire = struct.pack(f"!{6 + n_auv}B", *vals)
-    if len(wire) > NEED_PACKET_BYTES:
-        raise AssertionError(f"Encoded needs ({len(wire)} B) > NEED_PACKET_BYTES ({NEED_PACKET_BYTES} B)")
-    return wire
+    """Delegate variable-team-size fixed-point needs encoding to campe.evidence_codec."""
+    return encode_needs_bytes(
+        needs.n_target,
+        needs.n_intent,
+        needs.n_current,
+        needs.regret_target,
+        needs.regret_intent,
+        needs.regret_current,
+        needs.auv_needs,
+        n_auv=n_auv,
+    )
 
 
 def _decode_needs_var(wire: bytes, n_auv: int) -> DecisionNeeds:
-    vals = struct.unpack(f"!{6 + n_auv}B", wire)
-    return DecisionNeeds(
-        n_target=_dq_u8(vals[0], 1.0),
-        n_intent=_dq_u8(vals[1], 1.0),
-        n_current=_dq_u8(vals[2], 1.0),
-        regret_target=_dq_u8(vals[3], 1.0),
-        regret_intent=_dq_u8(vals[4], 1.0),
-        regret_current=_dq_u8(vals[5], 1.0),
-        auv_needs=tuple(_dq_u8(vals[6 + i], 1.0) for i in range(n_auv)),
-    )
+    return DecisionNeeds(*decode_needs_bytes(wire, n_auv=n_auv))
 
 
 class ScalableTriLoopEnv(TriLoopEnv):
