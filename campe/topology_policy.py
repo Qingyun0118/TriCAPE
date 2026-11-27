@@ -29,6 +29,25 @@ TOPOLOGY_FEATURE_DIM = FEATURE_DIM
 FEATURE_VERSION = 1
 
 
+def make_star_edges(n_auv: int = 4) -> tuple[tuple[int, int], ...]:
+    return tuple((0, node) for node in range(1, int(n_auv) + 1))
+
+
+def _infer_n_nodes(n_edges: int) -> int:
+    # Solve N*(N-1)/2 = n_edges
+    n = int(round((1.0 + math.sqrt(1.0 + 8.0 * n_edges)) / 2.0))
+    if n < 3 or n * (n - 1) // 2 != n_edges:
+        raise ValueError(f"Invalid complete-graph edge count: {n_edges}")
+    return n
+
+
+def _edges_for_count(n_edges: int) -> tuple[tuple[int, int], ...]:
+    if n_edges == 10:
+        return EDGES
+    n = _infer_n_nodes(n_edges)
+    return tuple(combinations(range(n), 2))
+
+
 def _array(state: Mapping[str, Any], key: str, shape: tuple[int, ...]) -> np.ndarray:
     value = np.asarray(state[key], dtype=np.float64)
     if value.shape != shape or not np.all(np.isfinite(value)):
@@ -38,8 +57,9 @@ def _array(state: Mapping[str, Any], key: str, shape: tuple[int, ...]) -> np.nda
 
 def _seen(values: Sequence[float]) -> np.ndarray:
     value = np.asarray(values)
-    if value.shape != (10,):
-        raise ValueError("edge_seen must contain ten entries")
+    if value.ndim != 1 or len(value) < 3:
+        raise ValueError("edge_seen must be a 1D edge sequence")
+    _infer_n_nodes(len(value))
     if value.dtype == np.bool_:
         return value.copy()
     timestamps = np.asarray(value, dtype=np.float64)
@@ -48,7 +68,8 @@ def _seen(values: Sequence[float]) -> np.ndarray:
 
 def observed_allowed(state: Mapping[str, Any]) -> np.ndarray:
     """The decoder has exactly the same received-information mask as policies."""
-    return (_array(state, "allowed", (10,)) > 0) & _seen(state["edge_seen"])
+    seen = _seen(state["edge_seen"])
+    return (_array(state, "allowed", seen.shape) > 0) & seen
 
 
 def build_features(state: Mapping[str, Any]) -> np.ndarray:
@@ -85,18 +106,23 @@ def build_features(state: Mapping[str, Any]) -> np.ndarray:
 
 def maximum_spanning_forest(
     weights: Sequence[float], allowed: Sequence[bool],
-    edge_seen: Sequence[bool] | None = None, max_edges: int = 4,
+    edge_seen: Sequence[bool] | None = None, max_edges: int | None = None,
 ) -> list[tuple[int, int]]:
     """Stable Kruskal decoding, without adding unavailable edges or cycles."""
     scores = np.asarray(weights, dtype=np.float64)
     mask = np.asarray(allowed, dtype=bool)
-    if scores.shape != (10,) or mask.shape != (10,) or not np.all(np.isfinite(scores)):
-        raise ValueError("weights and allowed must contain ten finite edge entries")
-    if not 0 <= max_edges <= 4:
-        raise ValueError("max_edges must be between zero and four")
+    if scores.ndim != 1 or mask.shape != scores.shape or not np.all(np.isfinite(scores)):
+        raise ValueError("weights and allowed must be matching 1D finite edge arrays")
+    n_edges = len(scores)
+    n_nodes = _infer_n_nodes(n_edges)
+    n_auv = n_nodes - 1
+    edges_list = _edges_for_count(n_edges)
+    limit = n_auv if max_edges is None else int(max_edges)
+    if not 0 <= limit <= n_auv:
+        raise ValueError(f"max_edges must be between zero and {n_auv}")
     if edge_seen is not None:
         mask = mask & _seen(edge_seen)
-    parent = list(range(5))
+    parent = list(range(n_nodes))
 
     def root(node):
         while parent[node] != node:
@@ -105,12 +131,12 @@ def maximum_spanning_forest(
         return node
 
     selected = []
-    for index in sorted(range(10), key=lambda k: (-scores[k], k)):
-        if len(selected) >= max_edges:
+    for index in sorted(range(n_edges), key=lambda k: (-scores[k], k)):
+        if len(selected) >= limit:
             break
         if not mask[index]:
             continue
-        first, second = EDGES[index]
+        first, second = edges_list[index]
         a, b = root(first), root(second)
         if a != b:
             parent[a] = b
@@ -125,18 +151,24 @@ def decode_edges(weights: Sequence[float], state: Mapping[str, Any]) -> list[tup
 class FixedTopology:
     """A strictly fixed initial star: failed star edges are never repaired."""
 
-    def __init__(self, seed: int = 0):
+    def __init__(self, seed: int = 0, n_auv: int = 4):
+        self.n_auv = int(n_auv)
+        self.star_edges = make_star_edges(self.n_auv)
         self.reset(seed)
 
     def reset(self, seed: int = 0) -> None:
         self.seed = int(seed)
 
     def decide(self, state: Mapping[str, Any]) -> list[tuple[int, int]]:
-        return list(STAR_EDGES)
+        if "aoi" in state and len(state["aoi"]) != self.n_auv:
+            return list(make_star_edges(len(state["aoi"])))
+        return list(self.star_edges)
 
 
 class RandomTopology:
-    def __init__(self, seed: int = 0):
+    def __init__(self, seed: int = 0, n_auv: int = 4):
+        self.n_auv = int(n_auv)
+        self.n_edges = (self.n_auv + 1) * self.n_auv // 2
         self.reset(seed)
 
     def reset(self, seed: int = 0) -> None:
@@ -144,13 +176,15 @@ class RandomTopology:
         self.rng = np.random.default_rng(np.random.SeedSequence([self.seed, 0x52414E44]))
 
     def decide(self, state: Mapping[str, Any]) -> list[tuple[int, int]]:
-        return decode_edges(self.rng.random(10), state)
+        n_edges = len(state["edge_seen"]) if "edge_seen" in state else self.n_edges
+        return decode_edges(self.rng.random(n_edges), state)
 
 
 class HeuristicTopology(FixedTopology):
     def decide(self, state: Mapping[str, Any]) -> list[tuple[int, int]]:
-        success = np.clip(_array(state, "edge_success", (10,)), 0.0, 1.0)
-        delay = _array(state, "edge_delay", (10,))
+        n_edges = len(state["edge_success"])
+        success = np.clip(_array(state, "edge_success", (n_edges,)), 0.0, 1.0)
+        delay = _array(state, "edge_delay", (n_edges,))
         return decode_edges(success / np.maximum(delay, 1e-3), state)
 
 

@@ -36,8 +36,8 @@ class TopologyEnv(PursuitEnv):
     def __init__(self, cfg: SimConfig, policy, fault: FaultSpec | None = None,
                  uav_mode: str = "active", seed: int = 0,
                  settings: TopologyConfig | None = None, record: bool = True):
-        if cfg.n_auv != 4 or not math.isclose(cfg.dt, 0.5):
-            raise ValueError("the topology protocol requires four AUVs and dt=0.5 s")
+        if cfg.n_auv < 2 or not math.isclose(cfg.dt, 0.5):
+            raise ValueError("the topology protocol requires n_auv >= 2 and dt=0.5 s")
         if uav_mode not in {"active", "follow"}:
             raise ValueError("uav_mode must be active or follow")
         self.topology_policy = policy
@@ -52,8 +52,9 @@ class TopologyEnv(PursuitEnv):
         # estimator from observe() while rebuilding the original water state.
         self._topology_ready = False
         super().reset()
+        n_auv = self.cfg.n_auv
         self.network = AcousticNetwork(self.seed, self.fault_spec, dt=self.cfg.dt,
-                                       bandwidth=self.cfg.total_bandwidth)
+                                       bandwidth=self.cfg.total_bandwidth, n_auv=n_auv)
         self.network.record_events = self.record
         self.rf_queue = MessageQueue()
         self.radio = RadioLink(self.settings.radio, self.seed + 191_003,
@@ -62,14 +63,14 @@ class TopologyEnv(PursuitEnv):
                             self.usv_pos, self.seed + 191_001)
         self.filter = TargetFilter(np.r_[self.cached_target, self.cached_target_vel])
         self.sensing = ActiveSensingPlanner(self.settings.aerial, self.settings.radio)
-        self.held_commands = np.zeros((4, 2))
-        self.executed_commands = np.zeros((4, 2))
-        self.reported_commands = np.zeros((4, 2))
-        self.uplink_sample = np.zeros(4)
-        self._source_received = np.full(4, -1.0)
+        self.held_commands = np.zeros((n_auv, 2))
+        self.executed_commands = np.zeros((n_auv, 2))
+        self.reported_commands = np.zeros((n_auv, 2))
+        self.uplink_sample = np.zeros(n_auv)
+        self._source_received = np.full(n_auv, -1.0)
         self.telemetry_epochs = {}
         self._last_feedback_epoch = -1.0
-        self.downlink_sample = np.full(4, -np.inf)
+        self.downlink_sample = np.full(n_auv, -np.inf)
         self._last_air_sample = -1.0
         self._last_waypoint_sample = -1.0
         self.camera_observation = None
@@ -103,9 +104,9 @@ class TopologyEnv(PursuitEnv):
         np.fill_diagonal(distance, np.inf)
         min_pair = float(distance.min())
         radial = math.exp(-error / self.cfg.radial_tolerance)
-        gap_score = math.exp(-1.35 * max(0.0, gap / ideal_gap(4) - 1))
+        gap_score = math.exp(-1.35 * max(0.0, gap / ideal_gap(self.cfg.n_auv) - 1))
         score = .48 * radial + .42 * gap_score + .10 * min(1, min_pair / self.cfg.safety_distance)
-        stable = (gap <= self.cfg.capture_gap_multiplier * ideal_gap(4)
+        stable = (gap <= self.cfg.capture_gap_multiplier * ideal_gap(self.cfg.n_auv)
                   and error <= self.cfg.radial_tolerance and gap <= np.pi
                   and min_pair >= self.cfg.collision_distance)
         return dict(max_gap=gap, radius_error=error, min_pair=min_pair,
@@ -118,7 +119,7 @@ class TopologyEnv(PursuitEnv):
 
     def _estimated_risk(self, geom, target):
         offset = np.linalg.norm(target - self.cached_auv.mean(axis=0))
-        return float(np.clip(.45 * np.clip(geom["max_gap"] / (1.8 * ideal_gap(4)), 0, 1.5)
+        return float(np.clip(.45 * np.clip(geom["max_gap"] / (1.8 * ideal_gap(self.cfg.n_auv)), 0, 1.5)
                              + .35 * np.clip(geom["radius_error"] / (2 * self.cfg.radial_tolerance), 0, 1.5)
                              + .20 * offset / 18, 0, 1.5))
 
@@ -154,7 +155,7 @@ class TopologyEnv(PursuitEnv):
         state.update(positions=np.vstack((self.usv_pos, self.cached_auv)),
                      aoi=self.aoi.copy(), target_mean=self.filter.mean.copy(),
                      target_cov=self.filter.covariance.copy(),
-                     previous_edges=np.array([edge in self.selected_edges for edge in EDGES], float),
+                     previous_edges=np.array([edge in self.selected_edges for edge in self.network.edges], float),
                      budget=1.0)
         return state
 
@@ -198,7 +199,7 @@ class TopologyEnv(PursuitEnv):
             self.radio.send(distance=float(np.linalg.norm(self.uav.pos - np.r_[self.usv_pos, 0])),
                             time=now, sampled_at=exposure["time"], kind="aerial_observation",
                             source="uav", receiver="usv", payload=exposure)
-        for i in range(4):
+        for i in range(self.cfg.n_auv):
             payload = {"position": self.auv_pos[i] + domain.localization_noise * self.sensor_auv_noise[self.step_id, i],
                        "velocity": self.auv_vel[i].copy(),
                        "target": self.target_pos + domain.localization_noise * self.sensor_target_noise[self.step_id, i],
@@ -211,7 +212,7 @@ class TopologyEnv(PursuitEnv):
             self.network.send("command", 0, i + 1, {"velocity": np.asarray(command[i]).copy()},
                               now, now, self._step_snapshot, 64)
         if learning_active:
-            self.network.send("adaptation", 1 + self.step_id % 4, 0, {"active": float(learning_active)},
+            self.network.send("adaptation", 1 + self.step_id % self.cfg.n_auv, 0, {"active": float(learning_active)},
                               now, now, self._step_snapshot, int(self.cfg.learning_packet_bytes))
 
     def _consume(self, delivery):
@@ -279,12 +280,12 @@ class TopologyEnv(PursuitEnv):
         # Global channel counters are evaluator-only. The controller learns
         # link quality solely from reports that have reached the USV.
         received = self.network.received_state(end)
-        for i in range(4):
+        for i in range(self.cfg.n_auv):
             reached = {0: []}
             while i + 1 not in reached:
                 additions = {}
                 for edge in self.selected_edges:
-                    index = EDGES.index(edge)
+                    index = self.network.edge_index[edge]
                     if not received["allowed"][index]:
                         continue
                     a, b = edge
@@ -303,13 +304,14 @@ class TopologyEnv(PursuitEnv):
         self.last_control_bytes_step = 0.0  # parent cannot add untransported status bytes
 
     def feedback_transition(self, observation):
-        """Return only coherent, consecutive arrived four-node telemetry pairs.
+        """Return only coherent, consecutive arrived full-team telemetry pairs.
 
-        The original shared adapter expects a synchronous four-AUV transition.
+        The original shared adapter expects a synchronous multi-AUV transition.
         Missing or asynchronously sampled nodes must not be fabricated as zero
         motion. An incomplete epoch therefore cannot update that adapter.
         """
-        complete = [at for at, samples in self.telemetry_epochs.items() if len(samples) == 4]
+        n_auv = self.cfg.n_auv
+        complete = [at for at, samples in self.telemetry_epochs.items() if len(samples) == n_auv]
         for at in sorted(complete):
             before = at - self.cfg.dt
             if at <= self._last_feedback_epoch or before not in complete:
@@ -317,10 +319,10 @@ class TopologyEnv(PursuitEnv):
             first, second = copy.deepcopy(observation), copy.deepcopy(observation)
             for item, sample_time in ((first, before), (second, at)):
                 packets = self.telemetry_epochs[sample_time]
-                item["self_pos"] = np.asarray([packets[i]["position"] for i in range(4)], np.float32)
+                item["self_pos"] = np.asarray([packets[i]["position"] for i in range(n_auv)], np.float32)
                 item["team_pos"] = item["self_pos"].copy()
-                item["auv_vel"] = np.asarray([packets[i]["velocity"] for i in range(4)], np.float32)
-            executed = np.asarray([self.telemetry_epochs[at][i]["executed_command"] for i in range(4)])
+                item["auv_vel"] = np.asarray([packets[i]["velocity"] for i in range(n_auv)], np.float32)
+            executed = np.asarray([self.telemetry_epochs[at][i]["executed_command"] for i in range(n_auv)])
             self._last_feedback_epoch = at
             return first, second, executed
         return None
@@ -357,7 +359,7 @@ class TopologyEnv(PursuitEnv):
                "topology_version": getattr(self.network, "version", 0),
                "fault_active": self.network.fault_process.active(now),
                "strength": self.fault_spec.level if now >= self.fault_spec.start else 0}
-        for i in range(4):
+        for i in range(self.cfg.n_auv):
             row.update({f"auv{i}_x": self.auv_pos[i, 0], f"auv{i}_y": self.auv_pos[i, 1],
                         f"node{i+1}_aoi": self.aoi[i],
                         f"command{i}_sampled_at": None if not np.isfinite(self.downlink_sample[i]) else self.downlink_sample[i],
